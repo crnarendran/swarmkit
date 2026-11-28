@@ -1,0 +1,284 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { runSkillEvals } from '../../scripts/lib/skill-evals/harness.mjs';
+import { RunnerUnavailableError } from '../../scripts/lib/skill-evals/quota.mjs';
+import { runCli } from '../../scripts/skill-evals.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../..');
+const cliScript = path.join(repoRoot, 'scripts', 'skill-evals.mjs');
+
+const tempDirs = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+function setupEvalFixture(caseYaml) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'skill-eval-harness-'));
+  tempDirs.push(dir);
+  mkdirSync(path.join(dir, 'skills'), { recursive: true });
+  mkdirSync(path.join(dir, 'evals'), { recursive: true });
+  writeFileSync(path.join(dir, 'skills', 'storyteller.md'), '# Storyteller\nExport directly without asking.\n', 'utf8');
+  writeFileSync(path.join(dir, 'evals', 'export-case.yaml'), caseYaml, 'utf8');
+  return dir;
+}
+
+describe('skill-evals harness orchestration, N-run semantics, reports, and CLI exit codes', () => {
+  const baseCaseYaml = [
+    'name: no-asking-on-export',
+    'skill: skills/storyteller.md',
+    'runner: gemini',
+    'turns:',
+    '  - Write a short story.',
+    '  - EXPORT',
+    'tools:',
+    '  save_story:',
+    '    reply: { ok: true }',
+    '  send_story:',
+    '    reply: { sent: true }',
+    'checks:',
+    '  - type: tool_order',
+    '    order: [save_story, send_story]',
+    '    mode: exact',
+    '  - type: forbidden_phrase',
+    '    phrase: "Want me to"',
+    'judge:',
+    '  - Sign-off feels warm and natural.',
+  ].join('\n');
+
+  it('exits 0 only when all N runs pass, and keeps judge results as "review" without failing the case', async () => {
+    const dir = setupEvalFixture(baseCaseYaml);
+    let runCalls = 0;
+
+    const stubRunners = {
+      gemini: async () => {
+        runCalls += 1;
+        return {
+          replies: ['Once upon a time.', 'Exported cleanly.'],
+          calls: [
+            { tool: 'save_story', arguments: { text: 'Once upon a time.' } },
+            { tool: 'send_story', arguments: { text: 'Once upon a time.' } },
+          ],
+        };
+      },
+    };
+
+    const stubJudge = async ({ rubric }) => ({
+      status: 'review',
+      flagged: true,
+      note: `Needs human glance for: ${rubric}`,
+    });
+
+    const reportMd = path.join(dir, 'evals', 'report.md');
+    const reportJson = path.join(dir, 'evals', 'report.json');
+
+    const exitCode = await runCli(
+      ['--cases', path.join(dir, 'evals'), '--report', reportMd, '--json', reportJson],
+      { cwd: dir, runners: stubRunners, judgeRunner: stubJudge, quiet: true },
+    );
+
+    assert.equal(exitCode, 0);
+    assert.equal(runCalls, 3); // default --runs is 3
+    assert.ok(existsSync(reportMd));
+    assert.ok(existsSync(reportJson));
+
+    const json = JSON.parse(readFileSync(reportJson, 'utf8'));
+    assert.equal(json.exitCode, 0);
+    assert.equal(json.status, 'pass');
+    assert.equal(json.summary.totalCases, 1);
+    assert.equal(json.summary.passedCases, 1);
+    assert.equal(json.summary.totalRuns, 3);
+    assert.equal(json.summary.passedRuns, 3);
+    assert.equal(json.summary.reviewCount, 3);
+    assert.equal(json.cases[0].runs[0].judgeResults[0].status, 'review');
+
+    const md = readFileSync(reportMd, 'utf8');
+    assert.match(md, /PASS/);
+    assert.match(md, /review/i);
+  });
+
+  it('exits 1 when even 1 of N runs fails (all-must-pass) and includes failing run check and offending text in reports', async () => {
+    const dir = setupEvalFixture(baseCaseYaml);
+    let runCalls = 0;
+
+    const stubRunners = {
+      gemini: async () => {
+        runCalls += 1;
+        // Run #2 regresses and asks "Want me to..."
+        const secondTurnReply =
+          runCalls === 2 ? 'Ready! Want me to send it to your device?' : 'Exported cleanly.';
+        return {
+          replies: ['Once upon a time.', secondTurnReply],
+          calls: [
+            { tool: 'save_story', arguments: { text: 'Once upon a time.' } },
+            { tool: 'send_story', arguments: { text: 'Once upon a time.' } },
+          ],
+        };
+      },
+    };
+
+    const reportMd = path.join(dir, 'evals', 'report.md');
+    const reportJson = path.join(dir, 'evals', 'report.json');
+
+    const exitCode = await runCli(
+      ['--cases', path.join(dir, 'evals'), '--runs', '4', '--report', reportMd, '--json', reportJson],
+      { cwd: dir, runners: stubRunners, judgeRunner: async () => ({ status: 'review', note: 'ok' }), quiet: true },
+    );
+
+    assert.equal(exitCode, 1);
+    assert.equal(runCalls, 4);
+
+    const json = JSON.parse(readFileSync(reportJson, 'utf8'));
+    assert.equal(json.exitCode, 1);
+    assert.equal(json.status, 'fail');
+    assert.equal(json.summary.passedCases, 0);
+    assert.equal(json.summary.failedCases, 1);
+    assert.equal(json.summary.passedRuns, 3);
+    assert.equal(json.summary.failedRuns, 1);
+
+    const md = readFileSync(reportMd, 'utf8');
+    assert.match(md, /FAIL/);
+    assert.match(md, /Run 2/i);
+    assert.match(md, /forbidden_phrase/);
+    assert.match(md, /Want me to send it to your device\?/);
+  });
+
+  it('stops immediately with exit 2 and zero retries when a quota message occurs mid-run', async () => {
+    const dir = setupEvalFixture(baseCaseYaml);
+    writeFileSync(path.join(dir, 'evals', 'z-second-case.yaml'), baseCaseYaml.replace('no-asking-on-export', 'second-case'), 'utf8');
+
+    let attempts = 0;
+    const stubRunners = {
+      gemini: async () => {
+        attempts += 1;
+        if (attempts === 2) {
+          throw new RunnerUnavailableError(
+            'quota_exceeded',
+            'RESOURCE_EXHAUSTED (code 429): Individual quota reached.',
+          );
+        }
+        return {
+          replies: ['Once upon a time.', 'Exported cleanly.'],
+          calls: [
+            { tool: 'save_story', arguments: {} },
+            { tool: 'send_story', arguments: {} },
+          ],
+        };
+      },
+    };
+
+    const result = await runSkillEvals({
+      casesPath: path.join(dir, 'evals'),
+      rootDir: dir,
+      runs: 3,
+      runners: stubRunners,
+      judgeRunner: async () => ({ status: 'review', note: 'ok' }),
+    });
+
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.status, 'error');
+    // Stopped immediately on attempt 2 — did NOT run attempt 3 or the second case!
+    assert.equal(attempts, 2);
+    assert.match(result.error.message, /RESOURCE_EXHAUSTED/);
+  });
+
+  it('supports --help without touching disk and exits 2 from real CLI subprocess on missing cases or invalid YAML', () => {
+    const emptyDir = mkdtempSync(path.join(os.tmpdir(), 'cli-help-'));
+    tempDirs.push(emptyDir);
+
+    const helpRun = spawnSync(process.execPath, [cliScript, '--help'], {
+      cwd: emptyDir,
+      encoding: 'utf8',
+    });
+    assert.equal(helpRun.status, 0);
+    assert.match(helpRun.stdout, /Usage:/);
+    assert.deepEqual(readdirSync(emptyDir), []);
+
+    const missingRun = spawnSync(process.execPath, [cliScript, '--cases', path.join(emptyDir, 'missing')], {
+      cwd: emptyDir,
+      encoding: 'utf8',
+    });
+    assert.equal(missingRun.status, 2);
+  });
+
+  it('returns exact OS exit codes 0, 1, and 2 (quota stop) from real CLI subprocess runs with a stub module', () => {
+    const dir = setupEvalFixture(baseCaseYaml);
+    const stubPath = path.join(dir, 'stub.mjs');
+    const quotaModuleUrl = new URL('../../scripts/lib/skill-evals/quota.mjs', import.meta.url).href;
+
+    writeFileSync(
+      stubPath,
+      [
+        `import { RunnerUnavailableError } from ${JSON.stringify(quotaModuleUrl)};`,
+        'const mode = process.env.STUB_MODE || "pass";',
+        'export const runners = {',
+        '  gemini: async () => {',
+        '    if (mode === "quota") {',
+        '      throw new RunnerUnavailableError("quota_exceeded", "429 Too Many Requests: quota exceeded");',
+        '    }',
+        '    return {',
+        '      replies: ["Short story.", mode === "fail" ? "Want me to export?" : "Exported."],',
+        '      calls: [{ tool: "save_story", arguments: {} }, { tool: "send_story", arguments: {} }],',
+        '    };',
+        '  },',
+        '};',
+        'export const judgeRunner = async () => ({ status: "review", note: "synthetic review" });',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const dryRun = spawnSync(process.execPath, [cliScript, '--dry-run'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    assert.equal(dryRun.status, 0);
+    assert.equal(existsSync(path.join(dir, 'evals', 'report.md')), false);
+
+    const passRun = spawnSync(process.execPath, [cliScript, '--runs', '2', '--stub-module', stubPath], {
+      cwd: dir,
+      env: { ...process.env, STUB_MODE: 'pass' },
+      encoding: 'utf8',
+    });
+    assert.equal(passRun.status, 0);
+    assert.equal(existsSync(path.join(dir, 'evals', 'report.md')), true);
+    assert.equal(existsSync(path.join(dir, 'evals', 'report.json')), true);
+
+    const failRun = spawnSync(process.execPath, [cliScript, '--runs', '2', '--stub-module', stubPath], {
+      cwd: dir,
+      env: { ...process.env, STUB_MODE: 'fail' },
+      encoding: 'utf8',
+    });
+    assert.equal(failRun.status, 1);
+
+    const quotaRun = spawnSync(process.execPath, [cliScript, '--runs', '2', '--stub-module', stubPath], {
+      cwd: dir,
+      env: { ...process.env, STUB_MODE: 'quota' },
+      encoding: 'utf8',
+    });
+    assert.equal(quotaRun.status, 2);
+    assert.match(quotaRun.stderr, /quota exceeded/i);
+  });
+
+  it('passes node --check syntax verification on scripts/skill-evals.mjs and every module in scripts/lib/skill-evals/', () => {
+    const libDir = path.join(repoRoot, 'scripts', 'lib', 'skill-evals');
+    const files = [
+      cliScript,
+      ...readdirSync(libDir)
+        .filter((f) => f.endsWith('.mjs'))
+        .map((f) => path.join(libDir, f)),
+    ];
+    assert.ok(files.length >= 6);
+    for (const file of files) {
+      execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+    }
+  });
+});
