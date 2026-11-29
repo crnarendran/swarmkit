@@ -433,11 +433,27 @@ export function validateCase(rawDoc, filePath, options = {}) {
     throw new CaseValidationError(filePath, 'description', 'must be a string');
   }
 
-  if (typeof rawDoc.skill !== 'string' || rawDoc.skill.trim() === '') {
+  if (rawDoc.synthetic !== undefined && typeof rawDoc.synthetic !== 'boolean') {
+    throw new CaseValidationError(filePath, 'synthetic', 'must be a boolean');
+  }
+  if (options.requireSynthetic && rawDoc.synthetic !== true) {
+    throw new CaseValidationError(
+      filePath,
+      'synthetic',
+      'must be set to `synthetic: true` when running with `--gemini-auth api-key` (free-tier API-key mode accepts synthetic cases only)',
+    );
+  }
+
+  const effectiveSkillSpec =
+    typeof options.skillOverride === 'string' && options.skillOverride.trim() !== ''
+      ? options.skillOverride.trim()
+      : rawDoc.skill;
+
+  if (typeof effectiveSkillSpec !== 'string' || effectiveSkillSpec.trim() === '') {
     throw new CaseValidationError(filePath, 'skill', 'must be a non-empty path to the skill file');
   }
 
-  let skillPath = rawDoc.skill.trim();
+  let skillPath = effectiveSkillSpec.trim();
   let skillContent = '';
   if (!options.skipSkillFileCheck) {
     const resolved = resolveSkillFile(skillPath, filePath, rootDir);
@@ -516,8 +532,9 @@ export function validateCase(rawDoc, filePath, options = {}) {
   return {
     name,
     description: rawDoc.description ?? '',
+    synthetic: Boolean(rawDoc.synthetic),
     filePath,
-    skill: rawDoc.skill.trim(),
+    skill: effectiveSkillSpec.trim(),
     skillPath,
     skillContent,
     runner,

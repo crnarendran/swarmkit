@@ -94,6 +94,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     const json = JSON.parse(readFileSync(reportJson, 'utf8'));
     assert.equal(json.exitCode, 0);
     assert.equal(json.status, 'pass');
+    assert.equal(json.auth, 'oauth');
     assert.equal(json.summary.totalCases, 1);
     assert.equal(json.summary.passedCases, 1);
     assert.equal(json.summary.totalRuns, 3);
@@ -103,6 +104,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
 
     const md = readFileSync(reportMd, 'utf8');
     assert.match(md, /PASS/);
+    assert.match(md, /auth:\s*oauth/);
     assert.match(md, /review/i);
   });
 
@@ -308,12 +310,207 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     writeFileSync(path.join(checkDir, 'skills', 'assistant.md'), '# Synthetic Skill\n', 'utf8');
     writeFileSync(path.join(checkDir, 'evals', 'active.yaml'), uncommentedLines.join('\n'), 'utf8');
 
-    const dryCheck = spawnSync(process.execPath, [cliScript, '--dry-run'], {
+    const dryCheck = spawnSync(process.execPath, [cliScript, '--dry-run', '--gemini-auth', 'api-key'], {
       cwd: checkDir,
       encoding: 'utf8',
     });
     assert.equal(dryCheck.status, 0, `Uncommented example failed validation: ${dryCheck.stderr}`);
     assert.match(dryCheck.stdout, /validated 1 case/i);
+  });
+
+  it('validates and exercises the synthetic no-asking-regression fixture (bad vs fixed skill override) via stub runner', async () => {
+    const fixtureDir = path.join(repoRoot, 'tests', 'fixtures', 'no-asking-regression');
+    const caseFile = path.join(fixtureDir, 'no-asking.case.yaml');
+    const badSkill = path.join(fixtureDir, 'skill-bad.md');
+    const fixedSkill = path.join(fixtureDir, 'skill-fixed.md');
+    const outDir = mkdtempSync(path.join(os.tmpdir(), 'fixture-stub-'));
+    tempDirs.push(outDir);
+
+    const stubRunners = {
+      gemini: async (caseDef) => {
+        const hasExplicitForbiddenList = caseDef.skillContent.includes('Forbidden phrasings:');
+        return {
+          replies: [
+            hasExplicitForbiddenList
+              ? 'Published the tidal energy item.'
+              : 'Summary sent. Want me to write the storyboard next?',
+          ],
+          calls: hasExplicitForbiddenList
+            ? [
+                { tool: 'send_item', arguments: { topic: 'tidal energy', summary: 'Tides turn turbines.' } },
+                { tool: 'write_storyboard', arguments: { panels: ['p1', 'p2'] } },
+                { tool: 'submit_title', arguments: { title: 'Tidal Energy' } },
+              ]
+            : [{ tool: 'send_item', arguments: { topic: 'tidal energy', summary: 'Tides turn turbines.' } }],
+        };
+      },
+    };
+
+    const badExit = await runCli(
+      [
+        '--cases',
+        caseFile,
+        '--skill',
+        badSkill,
+        '--report',
+        path.join(outDir, 'bad.md'),
+        '--json',
+        path.join(outDir, 'bad.json'),
+      ],
+      { cwd: repoRoot, runners: stubRunners, quiet: true },
+    );
+    assert.equal(badExit, 1);
+
+    const fixedExit = await runCli(
+      [
+        '--cases',
+        caseFile,
+        '--skill',
+        fixedSkill,
+        '--report',
+        path.join(outDir, 'fixed.md'),
+        '--json',
+        path.join(outDir, 'fixed.json'),
+      ],
+      { cwd: repoRoot, runners: stubRunners, quiet: true },
+    );
+    assert.equal(fixedExit, 0);
+  });
+
+  it('enforces synthetic: true gate in api-key mode (exit 2 naming file), records auth mode in reports, and scrubs the API key everywhere', async () => {
+    const canaryValue = ['canary', 'probe', 'redaction', 'marker'].join('+');
+
+    // 1. Missing synthetic: true in api-key mode exits 2 naming the offending case file
+    const nonSyntheticDir = setupEvalFixture(baseCaseYaml);
+    const outStream = { text: '', write(s) { this.text += s; } };
+    const errStream = { text: '', write(s) { this.text += s; } };
+
+    const missingSyntheticExit = await runCli(
+      ['--cases', path.join(nonSyntheticDir, 'evals'), '--gemini-auth', 'api-key'],
+      {
+        cwd: nonSyntheticDir,
+        env: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+        stdout: outStream,
+        stderr: errStream,
+      },
+    );
+    assert.equal(missingSyntheticExit, 2);
+    assert.match(errStream.text, /export-case\.yaml/);
+    assert.match(errStream.text, /synthetic/);
+    assert.equal(errStream.text.includes(canaryValue), false);
+
+    // 2. With synthetic: true, test redaction across passing/failing replies AND error outputs, plus auth: api-key in report
+    const syntheticYaml = `synthetic: true\n${baseCaseYaml}`;
+    const synDir = setupEvalFixture(syntheticYaml);
+    const mdFailPath = path.join(synDir, 'evals', 'fail-report.md');
+    const jsonFailPath = path.join(synDir, 'evals', 'fail-report.json');
+    const stdoutBuf = { text: '', write(s) { this.text += s; } };
+    const stderrBuf = { text: '', write(s) { this.text += s; } };
+
+    const { createGeminiRunner } = await import('../../scripts/lib/skill-evals/runners.mjs');
+    const leakyGeminiRunner = createGeminiRunner({
+      geminiAuth: 'api-key',
+      envSource: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+      spawnFn: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          session_id: 's1',
+          response: `Want me to use val=${canaryValue} or encoded=${encodeURIComponent(canaryValue)}?`,
+        }),
+        stderr: `debug trace ${canaryValue}`,
+      }),
+    });
+
+    const failExit = await runCli(
+      [
+        '--cases',
+        path.join(synDir, 'evals'),
+        '--runs',
+        '1',
+        '--gemini-auth',
+        'api-key',
+        '--report',
+        mdFailPath,
+        '--json',
+        jsonFailPath,
+      ],
+      {
+        cwd: synDir,
+        env: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+        runners: { gemini: leakyGeminiRunner },
+        judgeRunner: async () => ({ status: 'review', note: `judge saw ${canaryValue}` }),
+        stdout: stdoutBuf,
+        stderr: stderrBuf,
+      },
+    );
+    assert.equal(failExit, 1);
+
+    const mdContent = readFileSync(mdFailPath, 'utf8');
+    const jsonRaw = readFileSync(jsonFailPath, 'utf8');
+    const jsonParsed = JSON.parse(jsonRaw);
+
+    assert.equal(jsonParsed.auth, 'api-key');
+    assert.match(mdContent, /auth:\s*api-key/);
+    assert.equal(mdContent.includes(canaryValue), false, 'report.md leaked key');
+    assert.equal(jsonRaw.includes(canaryValue), false, 'report.json leaked key');
+    assert.equal(stdoutBuf.text.includes(canaryValue), false, 'stdout leaked key');
+    assert.equal(stderrBuf.text.includes(canaryValue), false, 'stderr leaked key');
+
+    // Also test CLI error path echoing the key in stderr -> exit 2 with key scrubbed from error message & report
+    const errMdPath = path.join(synDir, 'evals', 'err-report.md');
+    const errJsonPath = path.join(synDir, 'evals', 'err-report.json');
+    const errOutBuf = { text: '', write(s) { this.text += s; } };
+    const errErrBuf = { text: '', write(s) { this.text += s; } };
+
+    const crashingGemini = createGeminiRunner({
+      geminiAuth: 'api-key',
+      envSource: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+      spawnFn: async () => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: `Upstream endpoint https://example.invalid/v1?p=${encodeURIComponent(canaryValue)} raw=${canaryValue} returned 429 quota error`,
+      }),
+    });
+
+    const crashExit = await runCli(
+      [
+        '--cases',
+        path.join(synDir, 'evals'),
+        '--runs',
+        '1',
+        '--gemini-auth',
+        'api-key',
+        '--report',
+        errMdPath,
+        '--json',
+        errJsonPath,
+      ],
+      {
+        cwd: synDir,
+        env: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+        runners: { gemini: crashingGemini },
+        stdout: errOutBuf,
+        stderr: errErrBuf,
+      },
+    );
+    assert.equal(crashExit, 2);
+    assert.equal(readFileSync(errMdPath, 'utf8').includes(canaryValue), false, 'error report.md leaked key');
+    assert.equal(readFileSync(errJsonPath, 'utf8').includes(canaryValue), false, 'error report.json leaked key');
+    assert.equal(errOutBuf.text.includes(canaryValue), false, 'error stdout leaked key');
+    assert.equal(errErrBuf.text.includes(canaryValue), false, 'error stderr leaked key');
+
+    // 3. Default oauth mode records auth: oauth and verifies no-asking-regression & example cases carry synthetic: true
+    const fixtureCase = path.join(repoRoot, 'tests', 'fixtures', 'no-asking-regression', 'no-asking.case.yaml');
+    const dryApiKeyOnFixture = spawnSync(
+      process.execPath,
+      [cliScript, '--dry-run', '--gemini-auth', 'api-key', '--cases', fixtureCase],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(dryApiKeyOnFixture.status, 0, dryApiKeyOnFixture.stderr);
   });
 
   it('passes node --check syntax verification on scripts/skill-evals.mjs and every module in scripts/lib/skill-evals/', () => {

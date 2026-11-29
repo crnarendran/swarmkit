@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -44,11 +44,18 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
   it('invokes gemini -p per turn with isolated settings, strips API keys, and uses --resume on follow-up turns', async () => {
     const invocations = [];
     const spawnFn = async (cmd, args, opts) => {
-      invocations.push({ cmd, args, opts });
+      const workspaceSettings = JSON.parse(
+        readFileSync(path.join(opts.cwd, '.gemini', 'settings.json'), 'utf8'),
+      );
+      invocations.push({ cmd, args, opts, workspaceSettings });
       assert.equal(opts.env.GEMINI_API_KEY, undefined);
       assert.equal(opts.env.GOOGLE_API_KEY, undefined);
       assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
+      assert.equal(opts.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH, undefined);
       assert.ok(opts.env.GEMINI_SYSTEM_MD);
+      assert.equal(workspaceSettings.security, undefined);
+      assert.deepEqual(workspaceSettings.tools, { core: [] });
+      assert.equal(workspaceSettings.mcpServers.eval_tools.trust, true);
       return {
         exitCode: 0,
         stdout: JSON.stringify({
@@ -65,7 +72,14 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       const runner = createGeminiRunner({ spawnFn });
       const res = await runner(makeDummyCase('gemini'), { runIndex: 0 });
       assert.equal(invocations.length, 2);
-      assert.ok(invocations[0].args.includes('-p'));
+      for (const inv of invocations) {
+        assert.ok(inv.args.includes('--skip-trust'));
+        const extIdx = inv.args.indexOf('-e');
+        assert.notEqual(extIdx, -1);
+        assert.equal(inv.args[extIdx + 1], 'none');
+        assert.ok(inv.args.includes('--allowed-mcp-server-names'));
+        assert.ok(inv.args.includes('-p'));
+      }
       assert.ok(!invocations[0].args.includes('--resume'));
       assert.ok(invocations[1].args.includes('--resume'));
       assert.equal(res.replies.length, 2);
@@ -203,5 +217,132 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
     assert.notEqual(outcome.status, 'pass');
     assert.notEqual(outcome.status, 'fail');
     assert.match(outcome.note, /Closing joke repeated/);
+  });
+
+  it('maps exit 55 untrusted-folder multi-line stderr to RunnerUnavailableError (exit 2) without 300-char truncation', async () => {
+    const multiLineStderr = [
+      'Security Warning: Skipping system settings file in insecure temporary folder.',
+      'Warning line 2: workspace folder verification is required before enabling workspace tools in headless mode.',
+      'Warning line 3: parent directory permissions allow write access by non-administrator accounts on this host.',
+      'Error (exit 55): Gemini CLI is not running in a trusted directory.',
+      'To proceed, either use `--skip-trust`, set the `GEMINI_CLI_TRUST_WORKSPACE=true` environment variable, or run `gemini` interactively once to trust this folder.',
+    ].join('\n');
+    assert.ok(multiLineStderr.length > 350);
+
+    const runner = createGeminiRunner({
+      spawnFn: async () => ({
+        exitCode: 55,
+        stdout: '',
+        stderr: multiLineStderr,
+      }),
+    });
+
+    await assert.rejects(
+      () => runner(makeDummyCase('gemini'), { runIndex: 0 }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.ok(
+          err.message.includes('GEMINI_CLI_TRUST_WORKSPACE=true'),
+          `Expected full multi-line stderr to be preserved, got: ${err.message}`,
+        );
+        assert.ok(err.message.includes('--skip-trust'));
+        return true;
+      },
+    );
+  });
+
+  it('supports --gemini-auth api-key via SKILL_EVALS_GEMINI_API_KEY only, sets gemini-api-key workspace auth, strips billing vars, and never puts the key in argv', async () => {
+    const canaryValue = ['canary', 'probe', 'alpha'].join('-');
+    const captured = [];
+
+    const runner = createGeminiRunner({
+      geminiAuth: 'api-key',
+      envSource: {
+        ...process.env,
+        SKILL_EVALS_GEMINI_API_KEY: canaryValue,
+        GOOGLE_API_KEY: 'stripped-one',
+        GOOGLE_GENAI_USE_VERTEXAI: 'true',
+        GOOGLE_CLOUD_PROJECT: 'stripped-two',
+        ANTHROPIC_API_KEY: 'stripped-three',
+      },
+      spawnFn: async (cmd, args, opts) => {
+        const ws = JSON.parse(readFileSync(path.join(opts.cwd, '.gemini', 'settings.json'), 'utf8'));
+        captured.push({ args, env: opts.env, ws });
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ session_id: 's1', response: 'Done.' }),
+          stderr: '',
+        };
+      },
+    });
+
+    await runner(makeDummyCase('gemini'), { runIndex: 0 });
+    assert.equal(captured.length, 2);
+    for (const c of captured) {
+      assert.equal(c.env.GEMINI_API_KEY, canaryValue);
+      assert.ok(c.env.GEMINI_CLI_HOME);
+      assert.equal(c.env.SKILL_EVALS_GEMINI_API_KEY, undefined);
+      assert.equal(c.env.GOOGLE_API_KEY, undefined);
+      assert.equal(c.env.GOOGLE_GENAI_USE_VERTEXAI, undefined);
+      assert.equal(c.env.GOOGLE_CLOUD_PROJECT, undefined);
+      assert.equal(c.env.ANTHROPIC_API_KEY, undefined);
+      assert.equal(c.args.some((a) => String(a).includes(canaryValue)), false);
+      assert.equal(c.ws.security?.auth?.selectedType, 'gemini-api-key');
+      assert.deepEqual(c.ws.tools, { core: [] });
+    }
+  });
+
+  it('exits 2 with "SKILL_EVALS_GEMINI_API_KEY is not set" when api-key mode is chosen and the env var is missing or blank', async () => {
+    for (const badVal of [undefined, '', '   ']) {
+      const envSource = { ...process.env };
+      if (badVal === undefined) delete envSource.SKILL_EVALS_GEMINI_API_KEY;
+      else envSource.SKILL_EVALS_GEMINI_API_KEY = badVal;
+
+      const runner = createGeminiRunner({
+        geminiAuth: 'api-key',
+        envSource,
+        spawnFn: async () => {
+          throw new Error('spawnFn must not be called when SKILL_EVALS_GEMINI_API_KEY is missing');
+        },
+      });
+
+      await assert.rejects(
+        () => runner(makeDummyCase('gemini'), { runIndex: 0 }),
+        (err) => {
+          assert.ok(err instanceof RunnerUnavailableError);
+          assert.equal(err.exitCode, 2);
+          assert.match(err.message, /SKILL_EVALS_GEMINI_API_KEY is not set/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('treats 429, RESOURCE_EXHAUSTED, or "quota" in CLI error output as quota_exceeded (exit 2)', async () => {
+    const samples = [
+      { exitCode: 1, stdout: '', stderr: 'HTTP 429 from upstream endpoint' },
+      { exitCode: 1, stdout: '', stderr: 'Error: RESOURCE_EXHAUSTED on free tier' },
+      { exitCode: 1, stdout: '', stderr: 'Request rejected: daily quota has been reached for this project' },
+      {
+        exitCode: 503,
+        stdout: '',
+        stderr: 'RetryableQuotaError: This model is currently experiencing high demand. Please try again later.',
+      },
+    ];
+    for (const sample of samples) {
+      const runner = createGeminiRunner({
+        spawnFn: async () => sample,
+      });
+      await assert.rejects(
+        () => runner(makeDummyCase('gemini'), { runIndex: 0 }),
+        (err) => {
+          assert.ok(err instanceof RunnerUnavailableError);
+          assert.equal(err.exitCode, 2);
+          assert.equal(err.reason, 'quota_exceeded');
+          return true;
+        },
+      );
+    }
   });
 });

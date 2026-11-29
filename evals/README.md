@@ -20,4 +20,4 @@ Place YAML skill-evaluation cases in this directory to verify what the target mo
 - `1` — At least one run failed a deterministic check; inspect `evals/report.md` for the failing run, check, and offending text.
 - `2` — Could not run (validation error, missing CLI/sign-in, or a quota/rate-limit message, which stops immediately without retrying).
 
-Evaluations use local CLI subscription sign-ins (`gemini -p` and `claude -p`) only—never API keys or paid overage. Keep fixtures synthetic and never place private user data in case files or committed reports.
+Claude evaluations use local subscription sign-ins (`claude -p`); Gemini evaluations default to `oauth` and support opt-in free-tier API-key mode (`--gemini-auth api-key` reading `SKILL_EVALS_GEMINI_API_KEY` from an unbilled project), which enforces `synthetic: true` on every case file. Never enable paid overage or put private user data in case files or committed reports.

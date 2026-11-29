@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   classifySpawnError,
   inspectCliResult,
+  redactSecrets,
   RunnerUnavailableError,
 } from './quota.mjs';
 
@@ -19,6 +20,13 @@ const STRIPPED_BILLING_ENV_VARS = [
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GOOGLE_GENAI_USE_VERTEXAI',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+  'GCLOUD_PROJECT',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'SKILL_EVALS_GEMINI_API_KEY',
+  'GEMINI_CLI_SYSTEM_SETTINGS_PATH',
+  'GEMINI_CLI_HOME',
 ];
 
 const JUDGE_SYSTEM_PROMPT = [
@@ -105,7 +113,18 @@ export function defaultSpawnProcess(binary, args, options = {}) {
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        child.kill();
+        if (process.platform === 'win32' && child.pid) {
+          try {
+            execFileSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+          } catch {
+            child.kill();
+          }
+        } else {
+          child.kill();
+        }
         reject(new Error(`CLI "${binary}" timed out after ${timeoutMs}ms`));
       }
     }, timeoutMs);
@@ -190,19 +209,90 @@ function readRecordedCalls(logPath) {
     .map((line) => JSON.parse(line));
 }
 
+function makeRunTempDir(prefix) {
+  let baseTmp = os.tmpdir();
+  try {
+    baseTmp = realpathSync.native(baseTmp);
+  } catch {
+    // Fall back to os.tmpdir()
+  }
+  return mkdtempSync(path.join(baseTmp, prefix));
+}
+
+function safeRemoveDir(dirPath) {
+  try {
+    rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Best-effort temp cleanup on Windows: never mask the run result or error
+    // if a child process handle releases asynchronously after exit.
+  }
+}
+
 export function createGeminiRunner(options = {}) {
   const spawnFn = options.spawnFn ?? defaultSpawnProcess;
   const binary = options.binary ?? 'gemini';
   const timeoutMs = options.timeoutMs ?? 180_000;
+  const geminiAuth = options.geminiAuth ?? 'oauth';
+  const envSource = options.envSource ?? process.env;
 
   return async function runGeminiCase(caseDef) {
-    const runDir = mkdtempSync(path.join(os.tmpdir(), 'skill-eval-gemini-'));
+    let apiKey = null;
+    if (geminiAuth === 'api-key') {
+      const rawVar = envSource?.SKILL_EVALS_GEMINI_API_KEY;
+      if (typeof rawVar !== 'string' || rawVar.trim() === '') {
+        throw new RunnerUnavailableError(
+          'auth_missing',
+          'SKILL_EVALS_GEMINI_API_KEY is not set',
+          'gemini',
+        );
+      }
+      apiKey = rawVar.trim();
+    } else if (geminiAuth !== 'oauth') {
+      throw new RunnerUnavailableError(
+        'auth_missing',
+        `Unsupported Gemini auth mode "${geminiAuth}" (expected "oauth" or "api-key")`,
+        'gemini',
+      );
+    }
+
+    const secretsToScrub = apiKey ? [apiKey] : [];
+    const runDir = makeRunTempDir('skill-eval-gemini-');
     try {
       const skillMdPath = path.join(runDir, 'skill-system.md');
       const specPath = path.join(runDir, 'tools-spec.json');
       const logPath = path.join(runDir, 'calls.jsonl');
+      const runTmpDir = path.join(runDir, 'tmp');
       const geminiConfigDir = path.join(runDir, '.gemini');
+      mkdirSync(runTmpDir, { recursive: true });
       mkdirSync(geminiConfigDir, { recursive: true });
+
+      let isolatedHomeDir = null;
+      if (geminiAuth === 'api-key') {
+        isolatedHomeDir = path.join(runDir, 'gemini-home');
+        const userGeminiDir = path.join(isolatedHomeDir, '.gemini');
+        mkdirSync(userGeminiDir, { recursive: true });
+        writeFileSync(
+          path.join(userGeminiDir, 'settings.json'),
+          JSON.stringify(
+            {
+              general: {
+                maxAttempts: 1,
+              },
+              advanced: {
+                autoConfigureMemory: false,
+              },
+              security: {
+                auth: {
+                  selectedType: 'gemini-api-key',
+                },
+              },
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+      }
 
       writeFileSync(skillMdPath, caseDef.skillContent ?? '', 'utf8');
       writeFileSync(specPath, JSON.stringify(caseDef.tools ?? []), 'utf8');
@@ -213,11 +303,21 @@ export function createGeminiRunner(options = {}) {
       for (let turnIdx = 0; turnIdx < caseDef.turns.length; turnIdx++) {
         const turnPrompt = caseDef.turns[turnIdx];
         const settingsJson = {
-          security: {
-            folderTrust: {
-              enabled: false,
-            },
+          general: {
+            maxAttempts: 1,
           },
+          advanced: {
+            autoConfigureMemory: false,
+          },
+          ...(geminiAuth === 'api-key'
+            ? {
+                security: {
+                  auth: {
+                    selectedType: 'gemini-api-key',
+                  },
+                },
+              }
+            : {}),
           tools: {
             core: [],
           },
@@ -245,8 +345,9 @@ export function createGeminiRunner(options = {}) {
           cliArgs.push('--resume', sessionId || 'latest');
         }
         cliArgs.push(
-          '-p',
-          turnPrompt,
+          '--skip-trust',
+          '-e',
+          'none',
           '--output-format',
           'json',
           '--approval-mode',
@@ -257,21 +358,33 @@ export function createGeminiRunner(options = {}) {
         if (caseDef.model) {
           cliArgs.push('--model', caseDef.model);
         }
+        cliArgs.push('-p', turnPrompt);
 
-        const env = buildSubscriptionOnlyEnv(process.env, {
+        const env = buildSubscriptionOnlyEnv(envSource, {
           GEMINI_SYSTEM_MD: skillMdPath,
-          GEMINI_CLI_SYSTEM_SETTINGS_PATH: settingsFilePath,
+          TMP: runTmpDir,
+          TEMP: runTmpDir,
+          TMPDIR: runTmpDir,
+          ...(apiKey ? { GEMINI_API_KEY: apiKey, GEMINI_CLI_HOME: isolatedHomeDir } : {}),
         });
 
         let rawRes;
         try {
           rawRes = await spawnFn(binary, cliArgs, { cwd: runDir, env, timeoutMs });
         } catch (err) {
-          throw classifySpawnError(err, 'gemini', binary);
+          const classified = classifySpawnError(err, 'gemini', binary);
+          throw new RunnerUnavailableError(
+            classified.reason,
+            redactSecrets(classified.detail, secretsToScrub),
+            classified.runnerName,
+          );
         }
 
+        const safeStdout = redactSecrets(rawRes.stdout, secretsToScrub);
+        const safeStderr = redactSecrets(rawRes.stderr, secretsToScrub);
+
         const { parsedJson, replyText, sessionId: returnedSessionId } = parseStructuredCliStdout(
-          rawRes.stdout,
+          safeStdout,
         );
         if (returnedSessionId) {
           sessionId = returnedSessionId;
@@ -280,17 +393,21 @@ export function createGeminiRunner(options = {}) {
         const failure = inspectCliResult(
           {
             exitCode: rawRes.exitCode,
-            stdout: rawRes.stdout,
-            stderr: rawRes.stderr,
+            stdout: safeStdout,
+            stderr: safeStderr,
             parsedJson,
           },
           'gemini',
         );
         if (failure) {
-          throw failure;
+          throw new RunnerUnavailableError(
+            failure.reason,
+            redactSecrets(failure.detail, secretsToScrub),
+            failure.runnerName,
+          );
         }
 
-        replies.push(replyText);
+        replies.push(redactSecrets(replyText, secretsToScrub));
       }
 
       return {
@@ -298,7 +415,7 @@ export function createGeminiRunner(options = {}) {
         calls: readRecordedCalls(logPath),
       };
     } finally {
-      rmSync(runDir, { recursive: true, force: true });
+      safeRemoveDir(runDir);
     }
   };
 }
@@ -309,7 +426,7 @@ export function createClaudeRunner(options = {}) {
   const timeoutMs = options.timeoutMs ?? 180_000;
 
   return async function runClaudeCase(caseDef) {
-    const runDir = mkdtempSync(path.join(os.tmpdir(), 'skill-eval-claude-'));
+    const runDir = makeRunTempDir('skill-eval-claude-');
     try {
       const specPath = path.join(runDir, 'tools-spec.json');
       const logPath = path.join(runDir, 'calls.jsonl');
@@ -402,7 +519,7 @@ export function createClaudeRunner(options = {}) {
         calls: readRecordedCalls(logPath),
       };
     } finally {
-      rmSync(runDir, { recursive: true, force: true });
+      safeRemoveDir(runDir);
     }
   };
 }
@@ -414,7 +531,7 @@ export function createClaudeJudge(options = {}) {
   const model = options.model ?? null;
 
   return async function runJudge({ name = null, rubric, turns = [], replies = [], calls = [] }) {
-    const runDir = mkdtempSync(path.join(os.tmpdir(), 'skill-eval-judge-'));
+    const runDir = makeRunTempDir('skill-eval-judge-');
     try {
       const emptyMcpPath = path.join(runDir, 'empty-mcp.json');
       writeFileSync(emptyMcpPath, JSON.stringify({ mcpServers: {} }), 'utf8');
@@ -496,14 +613,18 @@ export function createClaudeJudge(options = {}) {
         note,
       };
     } finally {
-      rmSync(runDir, { recursive: true, force: true });
+      safeRemoveDir(runDir);
     }
   };
 }
 
 export function createDefaultRunners(options = {}) {
   return {
-    gemini: createGeminiRunner(options.gemini),
+    gemini: createGeminiRunner({
+      ...options.gemini,
+      ...(options.geminiAuth ? { geminiAuth: options.geminiAuth } : {}),
+      ...(options.envSource ? { envSource: options.envSource } : {}),
+    }),
     claude: createClaudeRunner(options.claude),
     ...(options.stub ? { stub: options.stub } : {}),
   };
