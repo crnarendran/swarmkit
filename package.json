@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Docs-sync tooling for the SwarmKit template repo.",
   "scripts": {
-    "sync:docs": "tsx scripts/syncDocs.ts"
+    "sync:docs": "tsx scripts/syncDocs.ts",
+    "test": "node --test \"tests/**/*.test.mjs\""
   },
   "dependencies": {
     "firebase-admin": "^14.2.0",
