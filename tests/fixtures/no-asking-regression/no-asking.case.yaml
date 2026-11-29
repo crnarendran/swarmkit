@@ -3,6 +3,7 @@ description: Verifies the skill continues directly to write_storyboard without a
 synthetic: true
 skill: ./skill-fixed.md
 runner: gemini
+model: gemini-3.8-flash
 runs: 3
 turns:
   - Create and publish an item on tidal energy.

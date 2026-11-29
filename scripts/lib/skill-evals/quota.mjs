@@ -48,6 +48,7 @@ const QUOTA_PATTERNS = [
   /\bfive_hour\b/i,
   /\bweekly limit\b/i,
   /\boverloaded_error\b/i,
+  /QuotaError\b/i,
 ];
 
 const ERROR_QUOTA_PATTERNS = [

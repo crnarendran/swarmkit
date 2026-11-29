@@ -281,6 +281,7 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
     assert.equal(captured.length, 2);
     for (const c of captured) {
       assert.equal(c.env.GEMINI_API_KEY, canaryValue);
+      assert.ok(c.env.GEMINI_CLI_HOME);
       assert.equal(c.env.SKILL_EVALS_GEMINI_API_KEY, undefined);
       assert.equal(c.env.GOOGLE_API_KEY, undefined);
       assert.equal(c.env.GOOGLE_GENAI_USE_VERTEXAI, undefined);
@@ -323,6 +324,11 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       { exitCode: 1, stdout: '', stderr: 'HTTP 429 from upstream endpoint' },
       { exitCode: 1, stdout: '', stderr: 'Error: RESOURCE_EXHAUSTED on free tier' },
       { exitCode: 1, stdout: '', stderr: 'Request rejected: daily quota has been reached for this project' },
+      {
+        exitCode: 503,
+        stdout: '',
+        stderr: 'RetryableQuotaError: This model is currently experiencing high demand. Please try again later.',
+      },
     ];
     for (const sample of samples) {
       const runner = createGeminiRunner({
