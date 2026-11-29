@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -41,7 +41,7 @@ function makeDummyCase(runnerName) {
 }
 
 describe('gemini, claude, and judge runner adapters & exit-2 error classification', () => {
-  it('invokes gemini -p per turn with isolated settings, strips API keys, and uses --resume on follow-up turns', async () => {
+  it('invokes gemini -p per turn with isolated settings, pins utility aliases, trims context/tool bloat, strips API keys, and uses --resume on follow-up turns', async () => {
     const invocations = [];
     const spawnFn = async (cmd, args, opts) => {
       const workspaceSettings = JSON.parse(
@@ -52,9 +52,30 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       assert.equal(opts.env.GOOGLE_API_KEY, undefined);
       assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
       assert.equal(opts.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH, undefined);
+      assert.equal(opts.env.GEMINI_CLI_TRUST_WORKSPACE, 'true');
       assert.ok(opts.env.GEMINI_SYSTEM_MD);
       assert.equal(workspaceSettings.security, undefined);
-      assert.deepEqual(workspaceSettings.tools, { core: [] });
+      assert.deepEqual(workspaceSettings.tools, { core: ['mcp_eval_tools_record_item'] });
+      assert.equal(workspaceSettings.context?.includeDirectoryTree, false);
+      assert.deepEqual(workspaceSettings.context?.memoryBoundaryMarkers, []);
+      assert.equal(workspaceSettings.skills?.enabled, false);
+      assert.equal(workspaceSettings.experimental?.enableAgents, false);
+      assert.equal(workspaceSettings.general?.plan?.enabled, false);
+      assert.equal(workspaceSettings.useWriteTodos, false);
+      assert.equal(workspaceSettings.model?.skipNextSpeakerCheck, true);
+      assert.equal(workspaceSettings.model?.disableLoopDetection, true);
+      assert.equal(
+        workspaceSettings.modelConfigs?.customAliases?.['next-speaker-checker']?.modelConfig?.model,
+        'gemini-3.6-flash',
+      );
+      assert.equal(
+        workspaceSettings.modelConfigs?.customAliases?.classifier?.modelConfig?.model,
+        'gemini-3.6-flash',
+      );
+      assert.equal(
+        workspaceSettings.modelConfigs?.customAliases?.['chat-base-3']?.modelConfig?.generateContentConfig?.thinkingConfig?.thinkingLevel,
+        'LOW',
+      );
       assert.equal(workspaceSettings.mcpServers.eval_tools.trust, true);
       return {
         exitCode: 0,
@@ -70,7 +91,8 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
     process.env.GEMINI_API_KEY = 'should-be-stripped';
     try {
       const runner = createGeminiRunner({ spawnFn });
-      const res = await runner(makeDummyCase('gemini'), { runIndex: 0 });
+      const dummyCase = { ...makeDummyCase('gemini'), model: 'gemini-3.6-flash' };
+      const res = await runner(dummyCase, { runIndex: 0 });
       assert.equal(invocations.length, 2);
       for (const inv of invocations) {
         assert.ok(inv.args.includes('--skip-trust'));
@@ -289,7 +311,7 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       assert.equal(c.env.ANTHROPIC_API_KEY, undefined);
       assert.equal(c.args.some((a) => String(a).includes(canaryValue)), false);
       assert.equal(c.ws.security?.auth?.selectedType, 'gemini-api-key');
-      assert.deepEqual(c.ws.tools, { core: [] });
+      assert.deepEqual(c.ws.tools, { core: ['mcp_eval_tools_record_item'] });
     }
   });
 
@@ -342,6 +364,99 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
           assert.equal(err.reason, 'quota_exceeded');
           return true;
         },
+      );
+    }
+  });
+
+  it('keeps redacted gemini-client-error-*.json and local telemetry logs only when keepCliArtifactsDir is enabled', async () => {
+    const canaryValue = ['canary', 'artifact', 'probe'].join('+');
+    const outRoot = mkdtempSync(path.join(os.tmpdir(), 'kept-artifacts-'));
+    tempDirs.push(outRoot);
+
+    // 1. Default off: telemetry is not enabled in workspace settings
+    const defaultRunner = createGeminiRunner({
+      spawnFn: async (_cmd, _args, opts) => {
+        const ws = JSON.parse(readFileSync(path.join(opts.cwd, '.gemini', 'settings.json'), 'utf8'));
+        assert.equal(ws.telemetry, undefined);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ session_id: 's0', response: 'ok' }),
+          stderr: '',
+        };
+      },
+    });
+    await defaultRunner(makeDummyCase('gemini'), { runIndex: 0 });
+    assert.deepEqual(readdirSync(outRoot), []);
+
+    // 2. Enabled: configures local telemetry outfile, copies telemetry + gemini-client-error-*.json even on 503 failure, and scrubs secrets
+    const artifactDir = path.join(outRoot, 'diag-run');
+    const diagRunner = createGeminiRunner({
+      geminiAuth: 'api-key',
+      keepCliArtifactsDir: artifactDir,
+      envSource: {
+        ...process.env,
+        SKILL_EVALS_GEMINI_API_KEY: canaryValue,
+      },
+      spawnFn: async (_cmd, _args, opts) => {
+        const ws = JSON.parse(readFileSync(path.join(opts.cwd, '.gemini', 'settings.json'), 'utf8'));
+        assert.equal(ws.telemetry?.enabled, true);
+        assert.equal(ws.telemetry?.target, 'local');
+        assert.ok(ws.telemetry?.outfile);
+        assert.equal(opts.env.GEMINI_TELEMETRY_ENABLED, 'true');
+        assert.equal(opts.env.GEMINI_TELEMETRY_TARGET, 'local');
+        assert.equal(opts.env.GEMINI_TELEMETRY_OUTFILE, ws.telemetry.outfile);
+
+        // Simulate CLI writing local telemetry and a gemini-client-error dump containing raw + URL-encoded secret
+        writeFileSync(
+          ws.telemetry.outfile,
+          JSON.stringify({
+            event: 'gemini_cli.api_error',
+            model_name: 'gemini-3.6-flash',
+            url: `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash?key=${encodeURIComponent(canaryValue)}`,
+            rawHeader: canaryValue,
+          }),
+          'utf8',
+        );
+        writeFileSync(
+          path.join(opts.env.TMP, 'gemini-client-error-Turn.run-2026-11-29T17-00-00Z.json'),
+          JSON.stringify({
+            error: { message: `503 RetryableQuotaError with token=${canaryValue}` },
+            context: [{ role: 'user', parts: [{ text: 'First turn' }] }],
+          }),
+          'utf8',
+        );
+
+        return {
+          exitCode: 503,
+          stdout: '',
+          stderr: 'RetryableQuotaError: This model is currently experiencing high demand.',
+        };
+      },
+    });
+
+    await assert.rejects(
+      () => diagRunner(makeDummyCase('gemini'), { runIndex: 0 }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.equal(err.reason, 'quota_exceeded');
+        return true;
+      },
+    );
+
+    const runSubdir = path.join(artifactDir, 'synthetic-case-run-1');
+    assert.equal(existsSync(runSubdir), true);
+    const keptFiles = readdirSync(runSubdir).sort();
+    assert.ok(keptFiles.some((f) => f.startsWith('gemini-client-error-') && f.endsWith('.json')));
+    assert.ok(keptFiles.some((f) => f.startsWith('telemetry-') && f.endsWith('.log')));
+
+    for (const file of keptFiles) {
+      const text = readFileSync(path.join(runSubdir, file), 'utf8');
+      assert.equal(text.includes(canaryValue), false, `Kept artifact ${file} leaked raw secret`);
+      assert.equal(
+        text.includes(encodeURIComponent(canaryValue)),
+        false,
+        `Kept artifact ${file} leaked URL-encoded secret`,
       );
     }
   });

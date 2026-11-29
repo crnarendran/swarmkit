@@ -1,6 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +37,26 @@ const STRIPPED_BILLING_ENV_VARS = [
   'SKILL_EVALS_GEMINI_API_KEY',
   'GEMINI_CLI_SYSTEM_SETTINGS_PATH',
   'GEMINI_CLI_HOME',
+  'GEMINI_CLI_TRUST_WORKSPACE',
+  'GEMINI_TELEMETRY_ENABLED',
+  'GEMINI_TELEMETRY_TRACES_ENABLED',
+  'GEMINI_TELEMETRY_TARGET',
+  'GEMINI_TELEMETRY_OUTFILE',
+  'GEMINI_TELEMETRY_LOG_PROMPTS',
+];
+
+const GEMINI_UTILITY_ALIASES = [
+  'classifier',
+  'prompt-completion',
+  'fast-ack-helper',
+  'edit-corrector',
+  'summarizer-default',
+  'summarizer-shell',
+  'loop-detection',
+  'loop-detection-double-check',
+  'next-speaker-checker',
+  'chat-compression-default',
+  'agent-history-provider-summarizer',
 ];
 
 const JUDGE_SYSTEM_PROMPT = [
@@ -228,14 +258,151 @@ function safeRemoveDir(dirPath) {
   }
 }
 
+function sanitizePathSegment(raw) {
+  return String(raw || 'case')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80) || 'case';
+}
+
+function formatGeminiMcpToolName(toolName) {
+  let valid = `mcp_eval_tools_${toolName}`.replace(/[^a-zA-Z0-9_\-.:]/g, '_');
+  if (/^[^a-zA-Z_]/.test(valid)) {
+    valid = `_${valid}`;
+  }
+  if (valid.length > 63) {
+    valid = `${valid.slice(0, 30)}...${valid.slice(-30)}`;
+  }
+  return valid;
+}
+
+function buildGeminiModelConfigs(requestedModel) {
+  const customAliases = {
+    'chat-base-3': {
+      extends: 'chat-base',
+      modelConfig: {
+        generateContentConfig: {
+          thinkingConfig: {
+            thinkingLevel: 'LOW',
+          },
+        },
+      },
+    },
+  };
+
+  const trimmed = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+  if (trimmed && trimmed !== 'auto') {
+    for (const aliasName of GEMINI_UTILITY_ALIASES) {
+      customAliases[aliasName] = {
+        extends: 'base',
+        modelConfig: {
+          model: trimmed,
+        },
+      };
+    }
+    if (/^gemini-3(?:\.\d+)?-/i.test(trimmed)) {
+      customAliases[trimmed] = {
+        extends: 'chat-base-3',
+        modelConfig: {
+          model: trimmed,
+        },
+      };
+    }
+  }
+
+  return { customAliases };
+}
+
+function redactArtifactText(rawText, secretsToScrub) {
+  let redacted = redactSecrets(rawText, secretsToScrub);
+  // Defense-in-depth: scrub any ?key=... query params or x-goog-api-key header values
+  redacted = redacted.replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]');
+  redacted = redacted.replace(/("x-goog-api-key"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
+  return redacted;
+}
+
+function collectFilesMatching(rootDir, predicate, maxDepth = 4, depth = 0) {
+  if (!rootDir || !existsSync(rootDir) || depth > maxDepth) return [];
+  const found = [];
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...collectFilesMatching(full, predicate, maxDepth, depth + 1));
+    } else if (entry.isFile() && predicate(entry.name, full)) {
+      found.push(full);
+    }
+  }
+  return found;
+}
+
+function persistRedactedGeminiArtifacts({
+  keepCliArtifactsDir,
+  caseName,
+  runIndex,
+  runTmpDir,
+  logPath,
+  isolatedHomeDir,
+  geminiConfigDir,
+  secretsToScrub,
+}) {
+  if (!keepCliArtifactsDir) return;
+  const runNumber = Number.isInteger(runIndex) ? runIndex + 1 : 1;
+  const targetDir = path.join(
+    keepCliArtifactsDir,
+    `${sanitizePathSegment(caseName)}-run-${runNumber}`,
+  );
+
+  const candidates = [
+    ...collectFilesMatching(
+      runTmpDir,
+      (name) =>
+        (name.startsWith('gemini-client-error-') && name.endsWith('.json')) ||
+        (name.startsWith('telemetry-') && name.endsWith('.log')),
+    ),
+    ...(existsSync(logPath) ? [logPath] : []),
+    ...collectFilesMatching(
+      isolatedHomeDir ? path.join(isolatedHomeDir, '.gemini', 'tmp') : null,
+      (name) => name.startsWith('session-') && name.endsWith('.json'),
+    ),
+    ...collectFilesMatching(
+      path.join(geminiConfigDir, 'tmp'),
+      (name) => name.startsWith('session-') && name.endsWith('.json'),
+    ),
+  ];
+
+  if (candidates.length === 0) {
+    mkdirSync(targetDir, { recursive: true });
+    return;
+  }
+
+  mkdirSync(targetDir, { recursive: true });
+  const usedNames = new Set();
+  for (const srcPath of candidates) {
+    try {
+      if (!statSync(srcPath).isFile()) continue;
+      const rawText = readFileSync(srcPath, 'utf8');
+      const safeText = redactArtifactText(rawText, secretsToScrub);
+      let outName = path.basename(srcPath);
+      if (usedNames.has(outName)) {
+        outName = `${usedNames.size}-${outName}`;
+      }
+      usedNames.add(outName);
+      writeFileSync(path.join(targetDir, outName), safeText, 'utf8');
+    } catch {
+      // Best-effort diagnostic artifact capture
+    }
+  }
+}
+
 export function createGeminiRunner(options = {}) {
   const spawnFn = options.spawnFn ?? defaultSpawnProcess;
   const binary = options.binary ?? 'gemini';
   const timeoutMs = options.timeoutMs ?? 180_000;
   const geminiAuth = options.geminiAuth ?? 'oauth';
+  const keepCliArtifactsDir = options.keepCliArtifactsDir ?? null;
   const envSource = options.envSource ?? process.env;
 
-  return async function runGeminiCase(caseDef) {
+  return async function runGeminiCase(caseDef, runMeta = {}) {
     let apiKey = null;
     if (geminiAuth === 'api-key') {
       const rawVar = envSource?.SKILL_EVALS_GEMINI_API_KEY;
@@ -257,16 +424,16 @@ export function createGeminiRunner(options = {}) {
 
     const secretsToScrub = apiKey ? [apiKey] : [];
     const runDir = makeRunTempDir('skill-eval-gemini-');
+    const skillMdPath = path.join(runDir, 'skill-system.md');
+    const specPath = path.join(runDir, 'tools-spec.json');
+    const logPath = path.join(runDir, 'calls.jsonl');
+    const runTmpDir = path.join(runDir, 'tmp');
+    const geminiConfigDir = path.join(runDir, '.gemini');
+    let isolatedHomeDir = null;
     try {
-      const skillMdPath = path.join(runDir, 'skill-system.md');
-      const specPath = path.join(runDir, 'tools-spec.json');
-      const logPath = path.join(runDir, 'calls.jsonl');
-      const runTmpDir = path.join(runDir, 'tmp');
-      const geminiConfigDir = path.join(runDir, '.gemini');
       mkdirSync(runTmpDir, { recursive: true });
       mkdirSync(geminiConfigDir, { recursive: true });
 
-      let isolatedHomeDir = null;
       if (geminiAuth === 'api-key') {
         isolatedHomeDir = path.join(runDir, 'gemini-home');
         const userGeminiDir = path.join(isolatedHomeDir, '.gemini');
@@ -277,11 +444,14 @@ export function createGeminiRunner(options = {}) {
             {
               general: {
                 maxAttempts: 1,
+                plan: { enabled: false },
+                topicUpdateNarration: false,
               },
               advanced: {
                 autoConfigureMemory: false,
               },
               security: {
+                folderTrust: { enabled: false },
                 auth: {
                   selectedType: 'gemini-api-key',
                 },
@@ -297,18 +467,45 @@ export function createGeminiRunner(options = {}) {
       writeFileSync(skillMdPath, caseDef.skillContent ?? '', 'utf8');
       writeFileSync(specPath, JSON.stringify(caseDef.tools ?? []), 'utf8');
 
+      const allowedGeminiMcpTools = (caseDef.tools ?? []).map((t) =>
+        formatGeminiMcpToolName(t.name),
+      );
+      const modelConfigs = buildGeminiModelConfigs(caseDef.model);
       const replies = [];
       let sessionId = null;
 
       for (let turnIdx = 0; turnIdx < caseDef.turns.length; turnIdx++) {
         const turnPrompt = caseDef.turns[turnIdx];
+        const telemetryOutfile = keepCliArtifactsDir
+          ? path.join(runTmpDir, `telemetry-turn-${turnIdx}.log`)
+          : null;
         const settingsJson = {
           general: {
             maxAttempts: 1,
+            plan: {
+              enabled: false,
+            },
+            topicUpdateNarration: false,
           },
           advanced: {
             autoConfigureMemory: false,
           },
+          context: {
+            includeDirectoryTree: false,
+            memoryBoundaryMarkers: [],
+          },
+          skills: {
+            enabled: false,
+          },
+          experimental: {
+            enableAgents: false,
+          },
+          useWriteTodos: false,
+          model: {
+            skipNextSpeakerCheck: true,
+            disableLoopDetection: true,
+          },
+          modelConfigs,
           ...(geminiAuth === 'api-key'
             ? {
                 security: {
@@ -318,8 +515,19 @@ export function createGeminiRunner(options = {}) {
                 },
               }
             : {}),
+          ...(telemetryOutfile
+            ? {
+                telemetry: {
+                  enabled: true,
+                  traces: true,
+                  target: 'local',
+                  outfile: telemetryOutfile,
+                  logPrompts: true,
+                },
+              }
+            : {}),
           tools: {
-            core: [],
+            core: allowedGeminiMcpTools,
           },
           mcpServers: {
             eval_tools: {
@@ -362,9 +570,21 @@ export function createGeminiRunner(options = {}) {
 
         const env = buildSubscriptionOnlyEnv(envSource, {
           GEMINI_SYSTEM_MD: skillMdPath,
+          GEMINI_CLI_TRUST_WORKSPACE: 'true',
           TMP: runTmpDir,
           TEMP: runTmpDir,
           TMPDIR: runTmpDir,
+          ...(telemetryOutfile
+            ? {
+                GEMINI_TELEMETRY_ENABLED: 'true',
+                GEMINI_TELEMETRY_TRACES_ENABLED: 'true',
+                GEMINI_TELEMETRY_TARGET: 'local',
+                GEMINI_TELEMETRY_OUTFILE: telemetryOutfile,
+                GEMINI_TELEMETRY_LOG_PROMPTS: 'true',
+                OTEL_BLRP_SCHEDULE_DELAY: '100',
+                OTEL_BSP_SCHEDULE_DELAY: '100',
+              }
+            : {}),
           ...(apiKey ? { GEMINI_API_KEY: apiKey, GEMINI_CLI_HOME: isolatedHomeDir } : {}),
         });
 
@@ -415,6 +635,16 @@ export function createGeminiRunner(options = {}) {
         calls: readRecordedCalls(logPath),
       };
     } finally {
+      persistRedactedGeminiArtifacts({
+        keepCliArtifactsDir,
+        caseName: caseDef.name,
+        runIndex: runMeta.runIndex ?? 0,
+        runTmpDir,
+        logPath,
+        isolatedHomeDir,
+        geminiConfigDir,
+        secretsToScrub,
+      });
       safeRemoveDir(runDir);
     }
   };
@@ -623,6 +853,9 @@ export function createDefaultRunners(options = {}) {
     gemini: createGeminiRunner({
       ...options.gemini,
       ...(options.geminiAuth ? { geminiAuth: options.geminiAuth } : {}),
+      ...(options.keepCliArtifactsDir
+        ? { keepCliArtifactsDir: options.keepCliArtifactsDir }
+        : {}),
       ...(options.envSource ? { envSource: options.envSource } : {}),
     }),
     claude: createClaudeRunner(options.claude),

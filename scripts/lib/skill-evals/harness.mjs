@@ -40,6 +40,7 @@ export async function runSkillEvals({
   runs: explicitRuns = null,
   skillOverride = null,
   geminiAuth = 'oauth',
+  keepCliArtifactsDir = null,
   env = process.env,
   runners: customRunners = null,
   judgeRunner: customJudge = null,
@@ -74,6 +75,7 @@ export async function runSkillEvals({
     customRunners ??
     createDefaultRunners({
       geminiAuth,
+      keepCliArtifactsDir,
       envSource: env,
     });
   const judgeRunner = customJudge ?? createClaudeJudge();

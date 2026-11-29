@@ -28,6 +28,7 @@ Options:
   --skill <path>               Override the skill file path for loaded case(s)
   --runs <N>                   Override run count per case (default: per-case runs or 3)
   --gemini-auth <oauth|api-key> Gemini auth mode (default: oauth; api-key reads SKILL_EVALS_GEMINI_API_KEY and requires synthetic: true)
+  --keep-cli-artifacts <dir>   Save redacted CLI error dumps and local telemetry logs per run into <dir> (default: off)
   --report <path>              Markdown report output path (default: evals/report.md)
   --json <path>                JSON report output path (default: evals/report.json)
   --dry-run                    Validate YAML cases and skill files without invoking any CLI or writing files
@@ -42,6 +43,7 @@ export function parseCliArgs(argv) {
     skillOverride: null,
     runs: null,
     geminiAuth: 'oauth',
+    keepCliArtifactsDir: null,
     reportMdPath: null,
     reportJsonPath: null,
     stubModule: null,
@@ -86,6 +88,10 @@ export function parseCliArgs(argv) {
         throw new Error(`--gemini-auth must be "oauth" or "api-key" (received "${val}")`);
       }
       opts.geminiAuth = val;
+    } else if (arg === '--keep-cli-artifacts' && argv[i + 1]) {
+      opts.keepCliArtifactsDir = argv[++i];
+    } else if (arg.startsWith('--keep-cli-artifacts=')) {
+      opts.keepCliArtifactsDir = arg.slice('--keep-cli-artifacts='.length);
     } else if (arg === '--report' && argv[i + 1]) {
       opts.reportMdPath = argv[++i];
     } else if (arg.startsWith('--report=')) {
@@ -175,6 +181,9 @@ export async function runCli(argv, deps = {}) {
     runs: opts.runs,
     skillOverride: opts.skillOverride,
     geminiAuth: opts.geminiAuth,
+    keepCliArtifactsDir: opts.keepCliArtifactsDir
+      ? path.resolve(cwd, opts.keepCliArtifactsDir)
+      : null,
     env,
     runners,
     judgeRunner,

@@ -220,6 +220,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     });
     assert.equal(helpRun.status, 0);
     assert.match(helpRun.stdout, /Usage:/);
+    assert.match(helpRun.stdout, /--keep-cli-artifacts/);
     assert.deepEqual(readdirSync(emptyDir), []);
 
     const stubDir = mkdtempSync(path.join(os.tmpdir(), 'cli-missing-'));
