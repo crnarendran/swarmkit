@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { runSkillEvals } from '../../scripts/lib/skill-evals/harness.mjs';
 import { RunnerUnavailableError } from '../../scripts/lib/skill-evals/quota.mjs';
+import { loadCaseFile, loadCases } from '../../scripts/lib/skill-evals/schema.mjs';
 import { runCli } from '../../scripts/skill-evals.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,22 @@ function setupEvalFixture(caseYaml) {
   writeFileSync(path.join(dir, 'skills', 'storyteller.md'), '# Storyteller\nExport directly without asking.\n', 'utf8');
   writeFileSync(path.join(dir, 'evals', 'export-case.yaml'), caseYaml, 'utf8');
   return dir;
+}
+
+function writeNoopStubModule(dir) {
+  const stubPath = path.join(dir, 'noop-stub.mjs');
+  writeFileSync(
+    stubPath,
+    [
+      'export const runners = {',
+      '  gemini: async () => ({ replies: [], calls: [] }),',
+      '  claude: async () => ({ replies: [], calls: [] }),',
+      '};',
+      'export const judgeRunner = async () => ({ status: "review", note: "noop" });',
+    ].join('\n'),
+    'utf8',
+  );
+  return stubPath;
 }
 
 describe('skill-evals harness orchestration, N-run semantics, reports, and CLI exit codes', () => {
@@ -205,11 +222,31 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     assert.match(helpRun.stdout, /Usage:/);
     assert.deepEqual(readdirSync(emptyDir), []);
 
-    const missingRun = spawnSync(process.execPath, [cliScript, '--cases', path.join(emptyDir, 'missing')], {
-      cwd: emptyDir,
-      encoding: 'utf8',
-    });
+    const stubDir = mkdtempSync(path.join(os.tmpdir(), 'cli-missing-'));
+    tempDirs.push(stubDir);
+    const stubPath = writeNoopStubModule(stubDir);
+
+    const missingRun = spawnSync(
+      process.execPath,
+      [cliScript, '--cases', path.join(stubDir, 'missing'), '--stub-module', stubPath],
+      {
+        cwd: stubDir,
+        encoding: 'utf8',
+      },
+    );
     assert.equal(missingRun.status, 2);
+
+    const badYamlPath = path.join(stubDir, 'invalid.case.yaml');
+    writeFileSync(badYamlPath, 'skill: [unterminated\n', 'utf8');
+    const invalidYamlRun = spawnSync(
+      process.execPath,
+      [cliScript, '--dry-run', '--cases', badYamlPath],
+      {
+        cwd: stubDir,
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(invalidYamlRun.status, 2);
   });
 
   it('returns exact OS exit codes 0, 1, and 2 (quota stop) from real CLI subprocess runs with a stub module', () => {
@@ -270,61 +307,115 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     assert.match(quotaRun.stderr, /quota exceeded/i);
   });
 
-  it('exits 0 and reports "no cases" on an empty or commented-only evals folder, including the repository template evals/ folder', () => {
-    // 1. Empty evals folder in a temp workspace exits 0 with "no cases" and leaves directory clean
-    const emptyWorkspace = mkdtempSync(path.join(os.tmpdir(), 'zero-cases-'));
-    tempDirs.push(emptyWorkspace);
-    mkdirSync(path.join(emptyWorkspace, 'evals'), { recursive: true });
+  it('exits 0 and reports "no cases" on an empty or commented-only evals folder in an isolated workspace', () => {
+    const workspace = mkdtempSync(path.join(os.tmpdir(), 'zero-cases-'));
+    tempDirs.push(workspace);
+    const evalsDir = path.join(workspace, 'evals');
+    mkdirSync(evalsDir, { recursive: true });
+    const stubPath = writeNoopStubModule(workspace);
 
-    const emptyRun = spawnSync(process.execPath, [cliScript, '--cases', 'evals'], {
-      cwd: emptyWorkspace,
-      encoding: 'utf8',
-    });
+    // 1. Empty evals folder exits 0 with "no cases" and leaves directory untouched
+    const emptyRun = spawnSync(
+      process.execPath,
+      [cliScript, '--cases', 'evals', '--stub-module', stubPath],
+      {
+        cwd: workspace,
+        encoding: 'utf8',
+      },
+    );
     assert.equal(emptyRun.status, 0);
     assert.match(emptyRun.stdout, /no cases/i);
-    assert.deepEqual(readdirSync(path.join(emptyWorkspace, 'evals')), []);
+    assert.deepEqual(readdirSync(evalsDir), []);
 
-    // 2. Repository template evals/ folder exits 0 with "no cases" via CLI, and its commented example parses validly when uncommented
-    const templateEvalsDir = path.join(repoRoot, 'evals');
-    const exampleCasePath = path.join(templateEvalsDir, 'example.case.yaml');
-    assert.equal(existsSync(exampleCasePath), true);
+    // 2. Commented-only YAML template in evals folder also exits 0 with "no cases" and writes no report
+    const commentedCasePath = path.join(evalsDir, 'commented.case.yaml');
+    writeFileSync(
+      commentedCasePath,
+      [
+        '## Commented-out template case',
+        '# name: sample-case',
+        '# synthetic: true',
+        '# skill: skills/assistant.md',
+        '# runner: gemini',
+      ].join('\n'),
+      'utf8',
+    );
 
-    const templateRun = spawnSync(process.execPath, [cliScript], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    });
-    assert.equal(templateRun.status, 0);
-    assert.match(templateRun.stdout, /no cases/i);
-    assert.equal(existsSync(path.join(templateEvalsDir, 'report.md')), false);
-
-    // Uncomment the YAML body of evals/example.case.yaml and verify it conforms to schema.mjs
-    const rawExample = readFileSync(exampleCasePath, 'utf8');
-    const uncommentedLines = rawExample
-      .split(/\r?\n/)
-      .filter((line) => !line.startsWith('##'))
-      .map((line) => line.replace(/^# ?/, ''));
-    const checkDir = mkdtempSync(path.join(os.tmpdir(), 'example-uncomment-'));
-    tempDirs.push(checkDir);
-    mkdirSync(path.join(checkDir, 'skills'), { recursive: true });
-    mkdirSync(path.join(checkDir, 'evals'), { recursive: true });
-    writeFileSync(path.join(checkDir, 'skills', 'assistant.md'), '# Synthetic Skill\n', 'utf8');
-    writeFileSync(path.join(checkDir, 'evals', 'active.yaml'), uncommentedLines.join('\n'), 'utf8');
-
-    const dryCheck = spawnSync(process.execPath, [cliScript, '--dry-run', '--gemini-auth', 'api-key'], {
-      cwd: checkDir,
-      encoding: 'utf8',
-    });
-    assert.equal(dryCheck.status, 0, `Uncommented example failed validation: ${dryCheck.stderr}`);
-    assert.match(dryCheck.stdout, /validated 1 case/i);
+    const commentedRun = spawnSync(
+      process.execPath,
+      [cliScript, '--cases', 'evals', '--stub-module', stubPath],
+      {
+        cwd: workspace,
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(commentedRun.status, 0);
+    assert.match(commentedRun.stdout, /no cases/i);
+    assert.equal(existsSync(path.join(evalsDir, 'report.md')), false);
+    assert.equal(existsSync(path.join(evalsDir, 'report.json')), false);
   });
 
-  it('validates and exercises the synthetic no-asking-regression fixture (bad vs fixed skill override) via stub runner', async () => {
-    const fixtureDir = path.join(repoRoot, 'tests', 'fixtures', 'no-asking-regression');
-    const caseFile = path.join(fixtureDir, 'no-asking.case.yaml');
-    const badSkill = path.join(fixtureDir, 'skill-bad.md');
-    const fixedSkill = path.join(fixtureDir, 'skill-fixed.md');
-    const outDir = mkdtempSync(path.join(os.tmpdir(), 'fixture-stub-'));
-    tempDirs.push(outDir);
+  it('validates and exercises a two-version no-asking regression case (bad vs fixed skill override) via inline temp files and stub runner', async () => {
+    const workDir = mkdtempSync(path.join(os.tmpdir(), 'inline-regression-'));
+    tempDirs.push(workDir);
+
+    const badSkill = path.join(workDir, 'skill-bad.md');
+    const fixedSkill = path.join(workDir, 'skill-fixed.md');
+    const caseFile = path.join(workDir, 'no-asking.case.yaml');
+    const outDir = path.join(workDir, 'out');
+    mkdirSync(outDir, { recursive: true });
+
+    writeFileSync(
+      badSkill,
+      [
+        '# Publisher Skill (v1)',
+        '1. Call `send_item` with topic and summary.',
+        '2. When `writeIn: "chat"` is returned, call `write_storyboard` and `submit_title`.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      fixedSkill,
+      [
+        '# Publisher Skill (v2)',
+        '1. Call `send_item` with topic and summary.',
+        '2. Immediately call `write_storyboard` and `submit_title` in the same turn without asking permission.',
+        'Forbidden phrasings: "Want me to", "Shall I".',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      caseFile,
+      [
+        'name: no-asking-between-steps',
+        'synthetic: true',
+        'skill: ./skill-fixed.md',
+        'runner: gemini',
+        'runs: 3',
+        'turns:',
+        '  - Create and publish an item on tidal energy.',
+        'tools:',
+        '  send_item:',
+        '    reply: { writeIn: chat }',
+        '  write_storyboard:',
+        '    reply: { ok: true }',
+        '  submit_title:',
+        '    reply: { ok: true }',
+        'checks:',
+        '  - type: call_count',
+        '    name: write_storyboard_called',
+        '    tool: write_storyboard',
+        '    min: 1',
+        '  - type: regex',
+        '    name: no_asking_phrases',
+        '    pattern: "want me to|shall i"',
+        '    flags: "i"',
+        '    mustMatch: false',
+      ].join('\n'),
+      'utf8',
+    );
 
     const stubRunners = {
       gemini: async (caseDef) => {
@@ -357,7 +448,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
         '--json',
         path.join(outDir, 'bad.json'),
       ],
-      { cwd: repoRoot, runners: stubRunners, quiet: true },
+      { cwd: workDir, runners: stubRunners, quiet: true },
     );
     assert.equal(badExit, 1);
 
@@ -372,7 +463,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
         '--json',
         path.join(outDir, 'fixed.json'),
       ],
-      { cwd: repoRoot, runners: stubRunners, quiet: true },
+      { cwd: workDir, runners: stubRunners, quiet: true },
     );
     assert.equal(fixedExit, 0);
   });
@@ -390,6 +481,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
       {
         cwd: nonSyntheticDir,
         env: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
+        runners: { gemini: async () => ({ replies: [], calls: [] }) },
         stdout: outStream,
         stderr: errStream,
       },
@@ -499,18 +591,17 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     assert.equal(errOutBuf.text.includes(canaryValue), false, 'error stdout leaked key');
     assert.equal(errErrBuf.text.includes(canaryValue), false, 'error stderr leaked key');
 
-    // 3. Default oauth mode records auth: oauth and verifies no-asking-regression & example cases carry synthetic: true
-    const fixtureCase = path.join(repoRoot, 'tests', 'fixtures', 'no-asking-regression', 'no-asking.case.yaml');
-    const dryApiKeyOnFixture = spawnSync(
+    // 3. Dry-run CLI validation in api-key mode succeeds on inline synthetic workspace without invoking runners
+    const dryApiKeyOnSynthetic = spawnSync(
       process.execPath,
-      [cliScript, '--dry-run', '--gemini-auth', 'api-key', '--cases', fixtureCase],
+      [cliScript, '--dry-run', '--gemini-auth', 'api-key', '--cases', path.join(synDir, 'evals')],
       {
-        cwd: repoRoot,
+        cwd: synDir,
         env: { ...process.env, SKILL_EVALS_GEMINI_API_KEY: canaryValue },
         encoding: 'utf8',
       },
     );
-    assert.equal(dryApiKeyOnFixture.status, 0, dryApiKeyOnFixture.stderr);
+    assert.equal(dryApiKeyOnSynthetic.status, 0, dryApiKeyOnSynthetic.stderr);
   });
 
   it('passes node --check syntax verification on scripts/skill-evals.mjs and every module in scripts/lib/skill-evals/', () => {
@@ -525,5 +616,40 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     for (const file of files) {
       execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
     }
+  });
+});
+
+describe('SwarmKit template example case (optional parse-only check)', () => {
+  it('parses evals/example.case.yaml without spawning when present, and skips cleanly when absent', (t) => {
+    const exampleCasePath = path.join(repoRoot, 'evals', 'example.case.yaml');
+    if (!existsSync(exampleCasePath)) {
+      t.skip('evals/example.case.yaml is not present in this workspace');
+      return;
+    }
+
+    // 1. As shipped (commented out), loadCases parses it to 0 active cases without spawning any process
+    assert.deepEqual(loadCases(exampleCasePath, { rootDir: repoRoot }), []);
+
+    // 2. Uncommented into a temp workspace with a placeholder skill file, it conforms to schema.mjs
+    const rawExample = readFileSync(exampleCasePath, 'utf8');
+    const uncommentedLines = rawExample
+      .split(/\r?\n/)
+      .filter((line) => !line.startsWith('##'))
+      .map((line) => line.replace(/^# ?/, ''));
+
+    const checkDir = mkdtempSync(path.join(os.tmpdir(), 'example-uncomment-'));
+    tempDirs.push(checkDir);
+    mkdirSync(path.join(checkDir, 'skills'), { recursive: true });
+    const activeYamlPath = path.join(checkDir, 'active.case.yaml');
+    writeFileSync(path.join(checkDir, 'skills', 'assistant.md'), '# Synthetic Skill\n', 'utf8');
+    writeFileSync(activeYamlPath, uncommentedLines.join('\n'), 'utf8');
+
+    const parsed = loadCaseFile(activeYamlPath, {
+      rootDir: checkDir,
+      requireSynthetic: true,
+    });
+    assert.equal(parsed.synthetic, true);
+    assert.equal(parsed.runner, 'gemini');
+    assert.ok(parsed.checks.length >= 1);
   });
 });
