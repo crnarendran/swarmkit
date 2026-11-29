@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -44,11 +44,18 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
   it('invokes gemini -p per turn with isolated settings, strips API keys, and uses --resume on follow-up turns', async () => {
     const invocations = [];
     const spawnFn = async (cmd, args, opts) => {
-      invocations.push({ cmd, args, opts });
+      const workspaceSettings = JSON.parse(
+        readFileSync(path.join(opts.cwd, '.gemini', 'settings.json'), 'utf8'),
+      );
+      invocations.push({ cmd, args, opts, workspaceSettings });
       assert.equal(opts.env.GEMINI_API_KEY, undefined);
       assert.equal(opts.env.GOOGLE_API_KEY, undefined);
       assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
+      assert.equal(opts.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH, undefined);
       assert.ok(opts.env.GEMINI_SYSTEM_MD);
+      assert.equal(workspaceSettings.security, undefined);
+      assert.deepEqual(workspaceSettings.tools, { core: [] });
+      assert.equal(workspaceSettings.mcpServers.eval_tools.trust, true);
       return {
         exitCode: 0,
         stdout: JSON.stringify({
@@ -65,7 +72,14 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       const runner = createGeminiRunner({ spawnFn });
       const res = await runner(makeDummyCase('gemini'), { runIndex: 0 });
       assert.equal(invocations.length, 2);
-      assert.ok(invocations[0].args.includes('-p'));
+      for (const inv of invocations) {
+        assert.ok(inv.args.includes('--skip-trust'));
+        const extIdx = inv.args.indexOf('-e');
+        assert.notEqual(extIdx, -1);
+        assert.equal(inv.args[extIdx + 1], 'none');
+        assert.ok(inv.args.includes('--allowed-mcp-server-names'));
+        assert.ok(inv.args.includes('-p'));
+      }
       assert.ok(!invocations[0].args.includes('--resume'));
       assert.ok(invocations[1].args.includes('--resume'));
       assert.equal(res.replies.length, 2);
@@ -203,5 +217,38 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
     assert.notEqual(outcome.status, 'pass');
     assert.notEqual(outcome.status, 'fail');
     assert.match(outcome.note, /Closing joke repeated/);
+  });
+
+  it('maps exit 55 untrusted-folder multi-line stderr to RunnerUnavailableError (exit 2) without 300-char truncation', async () => {
+    const multiLineStderr = [
+      'Security Warning: Skipping system settings file in insecure temporary folder.',
+      'Warning line 2: workspace folder verification is required before enabling workspace tools in headless mode.',
+      'Warning line 3: parent directory permissions allow write access by non-administrator accounts on this host.',
+      'Error (exit 55): Gemini CLI is not running in a trusted directory.',
+      'To proceed, either use `--skip-trust`, set the `GEMINI_CLI_TRUST_WORKSPACE=true` environment variable, or run `gemini` interactively once to trust this folder.',
+    ].join('\n');
+    assert.ok(multiLineStderr.length > 350);
+
+    const runner = createGeminiRunner({
+      spawnFn: async () => ({
+        exitCode: 55,
+        stdout: '',
+        stderr: multiLineStderr,
+      }),
+    });
+
+    await assert.rejects(
+      () => runner(makeDummyCase('gemini'), { runIndex: 0 }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.ok(
+          err.message.includes('GEMINI_CLI_TRUST_WORKSPACE=true'),
+          `Expected full multi-line stderr to be preserved, got: ${err.message}`,
+        );
+        assert.ok(err.message.includes('--skip-trust'));
+        return true;
+      },
+    );
   });
 });

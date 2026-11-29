@@ -159,7 +159,7 @@ export function inspectCliResult({ exitCode, stdout = '', stderr = '', parsedJso
       stderr.trim() ||
       stdout.trim() ||
       `process exited with code ${exitCode}`
-    ).slice(0, 300);
+    ).slice(0, 2000);
     return new RunnerUnavailableError(
       'runner_error',
       `CLI "${runnerName}" could not complete run (exit ${exitCode}): ${detail}`,

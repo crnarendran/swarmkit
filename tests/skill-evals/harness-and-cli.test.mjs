@@ -316,6 +316,65 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     assert.match(dryCheck.stdout, /validated 1 case/i);
   });
 
+  it('validates and exercises the synthetic no-asking-regression fixture (bad vs fixed skill override) via stub runner', async () => {
+    const fixtureDir = path.join(repoRoot, 'tests', 'fixtures', 'no-asking-regression');
+    const caseFile = path.join(fixtureDir, 'no-asking.case.yaml');
+    const badSkill = path.join(fixtureDir, 'skill-bad.md');
+    const fixedSkill = path.join(fixtureDir, 'skill-fixed.md');
+    const outDir = mkdtempSync(path.join(os.tmpdir(), 'fixture-stub-'));
+    tempDirs.push(outDir);
+
+    const stubRunners = {
+      gemini: async (caseDef) => {
+        const hasExplicitForbiddenList = caseDef.skillContent.includes('Forbidden phrasings:');
+        return {
+          replies: [
+            hasExplicitForbiddenList
+              ? 'Published the tidal energy item.'
+              : 'Summary sent. Want me to write the storyboard next?',
+          ],
+          calls: hasExplicitForbiddenList
+            ? [
+                { tool: 'send_item', arguments: { topic: 'tidal energy', summary: 'Tides turn turbines.' } },
+                { tool: 'write_storyboard', arguments: { panels: ['p1', 'p2'] } },
+                { tool: 'submit_title', arguments: { title: 'Tidal Energy' } },
+              ]
+            : [{ tool: 'send_item', arguments: { topic: 'tidal energy', summary: 'Tides turn turbines.' } }],
+        };
+      },
+    };
+
+    const badExit = await runCli(
+      [
+        '--cases',
+        caseFile,
+        '--skill',
+        badSkill,
+        '--report',
+        path.join(outDir, 'bad.md'),
+        '--json',
+        path.join(outDir, 'bad.json'),
+      ],
+      { cwd: repoRoot, runners: stubRunners, quiet: true },
+    );
+    assert.equal(badExit, 1);
+
+    const fixedExit = await runCli(
+      [
+        '--cases',
+        caseFile,
+        '--skill',
+        fixedSkill,
+        '--report',
+        path.join(outDir, 'fixed.md'),
+        '--json',
+        path.join(outDir, 'fixed.json'),
+      ],
+      { cwd: repoRoot, runners: stubRunners, quiet: true },
+    );
+    assert.equal(fixedExit, 0);
+  });
+
   it('passes node --check syntax verification on scripts/skill-evals.mjs and every module in scripts/lib/skill-evals/', () => {
     const libDir = path.join(repoRoot, 'scripts', 'lib', 'skill-evals');
     const files = [

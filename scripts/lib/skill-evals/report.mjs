@@ -36,7 +36,7 @@ export function renderMarkdownReport(reportData) {
     lines.push('| Case | Runner | Skill | Runs Passed | Verdict | Judge Status |');
     lines.push('|---|---|---|---|---|---|');
     for (const c of reportData.cases) {
-      const caseVerdict = c.passed ? 'PASS' : 'FAIL';
+      const caseVerdict = !c.completed ? 'COULD NOT RUN' : c.passed ? 'PASS' : 'FAIL';
       const reviewCount = c.runs.reduce((acc, r) => acc + (r.judgeResults?.length ?? 0), 0);
       const judgeCell = reviewCount > 0 ? `review (${reviewCount})` : '—';
       lines.push(
@@ -46,7 +46,7 @@ export function renderMarkdownReport(reportData) {
     lines.push('');
   }
 
-  const failingCases = reportData.cases.filter((c) => !c.passed);
+  const failingCases = reportData.cases.filter((c) => c.runs.some((r) => !r.passed));
   if (failingCases.length > 0) {
     lines.push('## Failing Runs');
     lines.push('');

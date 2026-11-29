@@ -24,6 +24,7 @@ const USAGE_TEXT = `Usage: node scripts/skill-evals.mjs [options]
 
 Options:
   --cases <path>    Directory or YAML file of eval cases (default: evals)
+  --skill <path>    Override the skill file path for loaded case(s)
   --runs <N>        Override run count per case (default: per-case runs or 3)
   --report <path>   Markdown report output path (default: evals/report.md)
   --json <path>     JSON report output path (default: evals/report.json)
@@ -36,6 +37,7 @@ export function parseCliArgs(argv) {
     help: false,
     dryRun: false,
     casesPath: 'evals',
+    skillOverride: null,
     runs: null,
     reportMdPath: null,
     reportJsonPath: null,
@@ -52,6 +54,10 @@ export function parseCliArgs(argv) {
       opts.casesPath = argv[++i];
     } else if (arg.startsWith('--cases=')) {
       opts.casesPath = arg.slice('--cases='.length);
+    } else if (arg === '--skill' && argv[i + 1]) {
+      opts.skillOverride = argv[++i];
+    } else if (arg.startsWith('--skill=')) {
+      opts.skillOverride = arg.slice('--skill='.length);
     } else if (arg === '--runs' && argv[i + 1]) {
       const parsed = Number.parseInt(argv[++i], 10);
       if (!Number.isInteger(parsed) || parsed < 1) {
@@ -106,7 +112,10 @@ export async function runCli(argv, deps = {}) {
 
   if (opts.dryRun) {
     try {
-      const cases = loadCases(opts.casesPath, { rootDir: cwd });
+      const cases = loadCases(opts.casesPath, {
+        rootDir: cwd,
+        skillOverride: opts.skillOverride,
+      });
       if (!quiet) {
         stdout.write(
           `Dry run OK: validated ${cases.length} case(s) from "${opts.casesPath}" (no models called).\n`,
@@ -138,6 +147,7 @@ export async function runCli(argv, deps = {}) {
     casesPath: opts.casesPath,
     rootDir: cwd,
     runs: opts.runs,
+    skillOverride: opts.skillOverride,
     runners,
     judgeRunner,
   });

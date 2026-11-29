@@ -38,6 +38,7 @@ export async function runSkillEvals({
   casesPath = 'evals',
   rootDir = process.cwd(),
   runs: explicitRuns = null,
+  skillOverride = null,
   runners: customRunners = null,
   judgeRunner: customJudge = null,
 } = {}) {
@@ -49,6 +50,7 @@ export async function runSkillEvals({
   try {
     loadedCases = loadCases(casesPath, {
       rootDir,
+      skillOverride,
       allowedRunners: Object.keys(runners),
     });
   } catch (err) {

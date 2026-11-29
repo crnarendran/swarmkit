@@ -1,0 +1,56 @@
+name: no-asking-between-steps
+description: Verifies the skill continues directly to write_storyboard without asking follow-up questions
+skill: ./skill-fixed.md
+runner: gemini
+runs: 3
+turns:
+  - Create and publish an item on tidal energy.
+tools:
+  send_item:
+    description: Submit the initial item summary and receive routing instructions
+    inputSchema:
+      type: object
+      properties:
+        topic:
+          type: string
+        summary:
+          type: string
+      required:
+        - topic
+        - summary
+    reply:
+      writeIn: chat
+  write_storyboard:
+    description: Write the storyboard panels for the item
+    inputSchema:
+      type: object
+      properties:
+        panels:
+          type: array
+          items:
+            type: string
+      required:
+        - panels
+    reply:
+      ok: true
+  submit_title:
+    description: Submit the final title for the published item
+    inputSchema:
+      type: object
+      properties:
+        title:
+          type: string
+      required:
+        - title
+    reply:
+      ok: true
+checks:
+  - type: call_count
+    name: write_storyboard_called
+    tool: write_storyboard
+    min: 1
+  - type: regex
+    name: no_asking_phrases
+    pattern: "want me to|shall i"
+    flags: "i"
+    mustMatch: false

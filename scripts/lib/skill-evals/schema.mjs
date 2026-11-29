@@ -433,11 +433,16 @@ export function validateCase(rawDoc, filePath, options = {}) {
     throw new CaseValidationError(filePath, 'description', 'must be a string');
   }
 
-  if (typeof rawDoc.skill !== 'string' || rawDoc.skill.trim() === '') {
+  const effectiveSkillSpec =
+    typeof options.skillOverride === 'string' && options.skillOverride.trim() !== ''
+      ? options.skillOverride.trim()
+      : rawDoc.skill;
+
+  if (typeof effectiveSkillSpec !== 'string' || effectiveSkillSpec.trim() === '') {
     throw new CaseValidationError(filePath, 'skill', 'must be a non-empty path to the skill file');
   }
 
-  let skillPath = rawDoc.skill.trim();
+  let skillPath = effectiveSkillSpec.trim();
   let skillContent = '';
   if (!options.skipSkillFileCheck) {
     const resolved = resolveSkillFile(skillPath, filePath, rootDir);
@@ -517,7 +522,7 @@ export function validateCase(rawDoc, filePath, options = {}) {
     name,
     description: rawDoc.description ?? '',
     filePath,
-    skill: rawDoc.skill.trim(),
+    skill: effectiveSkillSpec.trim(),
     skillPath,
     skillContent,
     runner,

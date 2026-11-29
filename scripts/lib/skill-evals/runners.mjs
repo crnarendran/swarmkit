@@ -19,6 +19,7 @@ const STRIPPED_BILLING_ENV_VARS = [
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GOOGLE_GENAI_USE_VERTEXAI',
+  'GEMINI_CLI_SYSTEM_SETTINGS_PATH',
 ];
 
 const JUDGE_SYSTEM_PROMPT = [
@@ -213,11 +214,6 @@ export function createGeminiRunner(options = {}) {
       for (let turnIdx = 0; turnIdx < caseDef.turns.length; turnIdx++) {
         const turnPrompt = caseDef.turns[turnIdx];
         const settingsJson = {
-          security: {
-            folderTrust: {
-              enabled: false,
-            },
-          },
           tools: {
             core: [],
           },
@@ -245,8 +241,9 @@ export function createGeminiRunner(options = {}) {
           cliArgs.push('--resume', sessionId || 'latest');
         }
         cliArgs.push(
-          '-p',
-          turnPrompt,
+          '--skip-trust',
+          '-e',
+          'none',
           '--output-format',
           'json',
           '--approval-mode',
@@ -257,10 +254,10 @@ export function createGeminiRunner(options = {}) {
         if (caseDef.model) {
           cliArgs.push('--model', caseDef.model);
         }
+        cliArgs.push('-p', turnPrompt);
 
         const env = buildSubscriptionOnlyEnv(process.env, {
           GEMINI_SYSTEM_MD: skillMdPath,
-          GEMINI_CLI_SYSTEM_SETTINGS_PATH: settingsFilePath,
         });
 
         let rawRes;
