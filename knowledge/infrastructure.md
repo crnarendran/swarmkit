@@ -67,15 +67,19 @@ just add a second hardcoded copy of the workflow.
    earlier yes never covers a later PR. No other role merges to
    production. Keep the branch protected, with force-push and deletion
    blocked for administrators too.
-2. **Data before code.** When code needs a data change (a new field, a
+2. **Skill behaviour gate.** Skills changed → run `npm run skill-evals`
+   (exit `0`), and paste the report summary into the promotion note. Evals
+   run on subscription sign-ins only; a quota or rate-limit message stops
+   the run without retrying.
+3. **Data before code.** When code needs a data change (a new field, a
    migrated record), make the data change first, or make the code read
    both shapes. Know which pushes deploy automatically. A push to an
    integration branch that also deploys a live backend ships the code
    before anyone runs the migration.
-3. **Platforms retire runtime versions on a date.** Pin the runtime
+4. **Platforms retire runtime versions on a date.** Pin the runtime
    deliberately, watch the provider's retirement schedule, and treat
    "runtime decommissioned" as a deploy failure to fix, not to retry.
-4. **State what you changed apart from what you inferred.** Before
+5. **State what you changed apart from what you inferred.** Before
    claiming a downstream effect, trace the whole path or observe it.
 
 ## CI minutes budget

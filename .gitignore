@@ -1,3 +1,5 @@
 node_modules/
 *.log
 .private-patterns
+evals/report.md
+evals/report.json

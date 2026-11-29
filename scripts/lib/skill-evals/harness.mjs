@@ -74,6 +74,24 @@ export async function runSkillEvals({
     };
   }
 
+  if (loadedCases.length === 0) {
+    return {
+      status: 'no_cases',
+      exitCode: 0,
+      generatedAt,
+      summary: {
+        totalCases: 0,
+        passedCases: 0,
+        failedCases: 0,
+        totalRuns: 0,
+        passedRuns: 0,
+        failedRuns: 0,
+        reviewCount: 0,
+      },
+      cases: [],
+    };
+  }
+
   const caseReports = [];
 
   for (const caseDef of loadedCases) {

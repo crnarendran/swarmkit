@@ -563,15 +563,28 @@ export function loadCases(casesTarget, options = {}) {
     throw new CaseValidationError(casesTarget, '<cases>', `cases path "${casesTarget}" does not exist`);
   }
   const st = statSync(absTarget);
-  if (st.isFile()) {
-    return [loadCaseFile(absTarget, options)];
-  }
-  if (!st.isDirectory()) {
+  const files = st.isFile() ? [absTarget] : st.isDirectory() ? collectYamlFiles(absTarget) : null;
+  if (!files) {
     throw new CaseValidationError(casesTarget, '<cases>', 'cases path must be a YAML file or directory');
   }
-  const files = collectYamlFiles(absTarget);
-  if (files.length === 0) {
-    throw new CaseValidationError(casesTarget, '<cases>', `no .yaml or .yml case files found in "${casesTarget}"`);
+
+  const activeCases = [];
+  for (const file of files) {
+    const rawText = readFileSync(file, 'utf8');
+    const parsed = parseYamlString(rawText, file);
+    // Empty or fully commented-out YAML template files are ignored cleanly
+    if (parsed === undefined || parsed === null) {
+      continue;
+    }
+    if (isPlainObject(parsed) && parsed.skip !== undefined) {
+      if (typeof parsed.skip !== 'boolean') {
+        throw new CaseValidationError(file, 'skip', 'must be a boolean');
+      }
+      if (parsed.skip) {
+        continue;
+      }
+    }
+    activeCases.push(validateCase(parsed, file, options));
   }
-  return files.map((f) => loadCaseFile(f, options));
+  return activeCases;
 }

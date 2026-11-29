@@ -159,6 +159,8 @@ export async function runCli(argv, deps = {}) {
   if (!quiet) {
     if (reportData.exitCode === 2) {
       stderr.write(`skill-evals could not complete (exit 2): ${reportData.error?.message}\n`);
+    } else if (reportData.status === 'no_cases') {
+      stdout.write(`Skill evals: no cases active in "${opts.casesPath}" (0 cases; exit 0).\n`);
     } else {
       stdout.write(renderMarkdownReport(reportData));
     }

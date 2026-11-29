@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Docs-sync tooling for the SwarmKit template repo.",
   "scripts": {
+    "skill-evals": "node scripts/skill-evals.mjs",
     "sync:docs": "tsx scripts/syncDocs.ts",
     "test": "node --test \"tests/**/*.test.mjs\""
   },

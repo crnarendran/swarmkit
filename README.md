@@ -44,6 +44,7 @@ SwarmKit strictly separates dynamic planning state from static project knowledge
 │   ├── domain_model.md         
 │   └── infrastructure.md       # Environments, services, secret mapping, known gaps
 ├── docs/                       # Auto-generated project documentation
+├── evals/                      # Skill behaviour evaluation cases
 ├── src/                        # Core application code
 ├── tests/                      # Automated test suites
 ├── ci/                         # Deployment pipelines
