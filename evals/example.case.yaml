@@ -8,6 +8,7 @@
 ##
 # name: assistant-export-behaviour
 # description: Verifies the assistant saves and publishes a note without asking follow-up questions
+# synthetic: true
 # skill: skills/assistant.md
 # runner: gemini
 # runs: 3

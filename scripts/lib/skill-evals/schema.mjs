@@ -433,6 +433,17 @@ export function validateCase(rawDoc, filePath, options = {}) {
     throw new CaseValidationError(filePath, 'description', 'must be a string');
   }
 
+  if (rawDoc.synthetic !== undefined && typeof rawDoc.synthetic !== 'boolean') {
+    throw new CaseValidationError(filePath, 'synthetic', 'must be a boolean');
+  }
+  if (options.requireSynthetic && rawDoc.synthetic !== true) {
+    throw new CaseValidationError(
+      filePath,
+      'synthetic',
+      'must be set to `synthetic: true` when running with `--gemini-auth api-key` (free-tier API-key mode accepts synthetic cases only)',
+    );
+  }
+
   const effectiveSkillSpec =
     typeof options.skillOverride === 'string' && options.skillOverride.trim() !== ''
       ? options.skillOverride.trim()
@@ -521,6 +532,7 @@ export function validateCase(rawDoc, filePath, options = {}) {
   return {
     name,
     description: rawDoc.description ?? '',
+    synthetic: Boolean(rawDoc.synthetic),
     filePath,
     skill: effectiveSkillSpec.trim(),
     skillPath,

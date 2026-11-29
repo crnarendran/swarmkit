@@ -20,6 +20,7 @@ export function renderMarkdownReport(reportData) {
   lines.push('# Skill Evals Report');
   lines.push('');
   lines.push(`- **Verdict:** ${verdictBanner} (exit ${reportData.exitCode})`);
+  lines.push(`- **Auth:** \`auth: ${reportData.auth ?? 'oauth'}\``);
   lines.push(`- **Generated:** ${reportData.generatedAt}`);
   lines.push(
     `- **Cases:** ${reportData.summary.passedCases}/${reportData.summary.totalCases} passed (${reportData.summary.passedRuns}/${reportData.summary.totalRuns} runs)`,

@@ -8,28 +8,30 @@
  * and writes Markdown + JSON reports.
  *
  * Exit codes:
- *   0 - Every run of every case passed
+ *   0 - Every run of every case passed (or zero active cases)
  *   1 - At least one run failed a deterministic check
- *   2 - Could not run (validation error, missing CLI/sign-in, or quota/limit stop)
+ *   2 - Could not run (validation error, missing CLI/sign-in/key, or quota/limit stop)
  */
 
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { runSkillEvals } from './lib/skill-evals/harness.mjs';
+import { redactSecrets } from './lib/skill-evals/quota.mjs';
 import { renderMarkdownReport, writeEvalReports } from './lib/skill-evals/report.mjs';
 import { loadCases } from './lib/skill-evals/schema.mjs';
 
 const USAGE_TEXT = `Usage: node scripts/skill-evals.mjs [options]
 
 Options:
-  --cases <path>    Directory or YAML file of eval cases (default: evals)
-  --skill <path>    Override the skill file path for loaded case(s)
-  --runs <N>        Override run count per case (default: per-case runs or 3)
-  --report <path>   Markdown report output path (default: evals/report.md)
-  --json <path>     JSON report output path (default: evals/report.json)
-  --dry-run         Validate YAML cases and skill files without invoking any CLI or writing files
-  -h, --help        Show this help message and exit 0
+  --cases <path>               Directory or YAML file of eval cases (default: evals)
+  --skill <path>               Override the skill file path for loaded case(s)
+  --runs <N>                   Override run count per case (default: per-case runs or 3)
+  --gemini-auth <oauth|api-key> Gemini auth mode (default: oauth; api-key reads SKILL_EVALS_GEMINI_API_KEY and requires synthetic: true)
+  --report <path>              Markdown report output path (default: evals/report.md)
+  --json <path>                JSON report output path (default: evals/report.json)
+  --dry-run                    Validate YAML cases and skill files without invoking any CLI or writing files
+  -h, --help                   Show this help message and exit 0
 `;
 
 export function parseCliArgs(argv) {
@@ -39,6 +41,7 @@ export function parseCliArgs(argv) {
     casesPath: 'evals',
     skillOverride: null,
     runs: null,
+    geminiAuth: 'oauth',
     reportMdPath: null,
     reportJsonPath: null,
     stubModule: null,
@@ -71,6 +74,18 @@ export function parseCliArgs(argv) {
         throw new Error(`--runs must be a positive integer (received "${raw}")`);
       }
       opts.runs = parsed;
+    } else if (arg === '--gemini-auth' && argv[i + 1]) {
+      const val = argv[++i];
+      if (val !== 'oauth' && val !== 'api-key') {
+        throw new Error(`--gemini-auth must be "oauth" or "api-key" (received "${val}")`);
+      }
+      opts.geminiAuth = val;
+    } else if (arg.startsWith('--gemini-auth=')) {
+      const val = arg.slice('--gemini-auth='.length);
+      if (val !== 'oauth' && val !== 'api-key') {
+        throw new Error(`--gemini-auth must be "oauth" or "api-key" (received "${val}")`);
+      }
+      opts.geminiAuth = val;
     } else if (arg === '--report' && argv[i + 1]) {
       opts.reportMdPath = argv[++i];
     } else if (arg.startsWith('--report=')) {
@@ -93,15 +108,19 @@ export function parseCliArgs(argv) {
 
 export async function runCli(argv, deps = {}) {
   const cwd = deps.cwd ?? process.cwd();
+  const env = deps.env ?? process.env;
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
   const quiet = Boolean(deps.quiet);
+  const secrets = [env?.SKILL_EVALS_GEMINI_API_KEY].filter(Boolean);
 
   let opts;
   try {
     opts = parseCliArgs(argv);
   } catch (err) {
-    if (!quiet) stderr.write(`skill-evals argument error: ${err.message}\n`);
+    if (!quiet) {
+      stderr.write(`skill-evals argument error: ${redactSecrets(err.message, secrets)}\n`);
+    }
     return 2;
   }
 
@@ -115,22 +134,25 @@ export async function runCli(argv, deps = {}) {
       const cases = loadCases(opts.casesPath, {
         rootDir: cwd,
         skillOverride: opts.skillOverride,
+        requireSynthetic: opts.geminiAuth === 'api-key',
       });
       if (!quiet) {
         stdout.write(
-          `Dry run OK: validated ${cases.length} case(s) from "${opts.casesPath}" (no models called).\n`,
+          `Dry run OK: validated ${cases.length} case(s) from "${opts.casesPath}" (auth: ${opts.geminiAuth}; no models called).\n`,
         );
       }
       return 0;
     } catch (err) {
-      if (!quiet) stderr.write(`skill-evals validation failed: ${err.message}\n`);
+      if (!quiet) {
+        stderr.write(`skill-evals validation failed: ${redactSecrets(err.message, secrets)}\n`);
+      }
       return 2;
     }
   }
 
   let runners = deps.runners ?? null;
   let judgeRunner = deps.judgeRunner ?? null;
-  const stubSpec = opts.stubModule ?? process.env.SKILL_EVALS_STUB_MODULE ?? null;
+  const stubSpec = opts.stubModule ?? env?.SKILL_EVALS_STUB_MODULE ?? null;
   if (!runners && stubSpec) {
     try {
       const modUrl = pathToFileURL(path.resolve(cwd, stubSpec)).href;
@@ -138,7 +160,11 @@ export async function runCli(argv, deps = {}) {
       runners = stubMod.runners ?? null;
       judgeRunner = judgeRunner ?? stubMod.judgeRunner ?? null;
     } catch (err) {
-      if (!quiet) stderr.write(`skill-evals failed to load stub module "${stubSpec}": ${err.message}\n`);
+      if (!quiet) {
+        stderr.write(
+          `skill-evals failed to load stub module "${stubSpec}": ${redactSecrets(err.message, secrets)}\n`,
+        );
+      }
       return 2;
     }
   }
@@ -148,6 +174,8 @@ export async function runCli(argv, deps = {}) {
     rootDir: cwd,
     runs: opts.runs,
     skillOverride: opts.skillOverride,
+    geminiAuth: opts.geminiAuth,
+    env,
     runners,
     judgeRunner,
   });
@@ -168,11 +196,13 @@ export async function runCli(argv, deps = {}) {
 
   if (!quiet) {
     if (reportData.exitCode === 2) {
-      stderr.write(`skill-evals could not complete (exit 2): ${reportData.error?.message}\n`);
+      stderr.write(
+        `skill-evals could not complete (exit 2): ${redactSecrets(reportData.error?.message, secrets)}\n`,
+      );
     } else if (reportData.status === 'no_cases') {
       stdout.write(`Skill evals: no cases active in "${opts.casesPath}" (0 cases; exit 0).\n`);
     } else {
-      stdout.write(renderMarkdownReport(reportData));
+      stdout.write(redactSecrets(renderMarkdownReport(reportData), secrets));
     }
   }
 
@@ -187,7 +217,10 @@ if (isMain) {
   runCli(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (err) => {
-      process.stderr.write(`skill-evals fatal error: ${err?.message || String(err)}\n`);
+      const secrets = [process.env.SKILL_EVALS_GEMINI_API_KEY].filter(Boolean);
+      process.stderr.write(
+        `skill-evals fatal error: ${redactSecrets(err?.message || String(err), secrets)}\n`,
+      );
       process.exit(2);
     },
   );

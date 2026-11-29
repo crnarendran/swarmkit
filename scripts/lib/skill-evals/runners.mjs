@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   classifySpawnError,
   inspectCliResult,
+  redactSecrets,
   RunnerUnavailableError,
 } from './quota.mjs';
 
@@ -19,6 +20,11 @@ const STRIPPED_BILLING_ENV_VARS = [
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GOOGLE_GENAI_USE_VERTEXAI',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+  'GCLOUD_PROJECT',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'SKILL_EVALS_GEMINI_API_KEY',
   'GEMINI_CLI_SYSTEM_SETTINGS_PATH',
 ];
 
@@ -195,8 +201,30 @@ export function createGeminiRunner(options = {}) {
   const spawnFn = options.spawnFn ?? defaultSpawnProcess;
   const binary = options.binary ?? 'gemini';
   const timeoutMs = options.timeoutMs ?? 180_000;
+  const geminiAuth = options.geminiAuth ?? 'oauth';
+  const envSource = options.envSource ?? process.env;
 
   return async function runGeminiCase(caseDef) {
+    let apiKey = null;
+    if (geminiAuth === 'api-key') {
+      const rawVar = envSource?.SKILL_EVALS_GEMINI_API_KEY;
+      if (typeof rawVar !== 'string' || rawVar.trim() === '') {
+        throw new RunnerUnavailableError(
+          'auth_missing',
+          'SKILL_EVALS_GEMINI_API_KEY is not set',
+          'gemini',
+        );
+      }
+      apiKey = rawVar.trim();
+    } else if (geminiAuth !== 'oauth') {
+      throw new RunnerUnavailableError(
+        'auth_missing',
+        `Unsupported Gemini auth mode "${geminiAuth}" (expected "oauth" or "api-key")`,
+        'gemini',
+      );
+    }
+
+    const secretsToScrub = apiKey ? [apiKey] : [];
     const runDir = mkdtempSync(path.join(os.tmpdir(), 'skill-eval-gemini-'));
     try {
       const skillMdPath = path.join(runDir, 'skill-system.md');
@@ -214,6 +242,15 @@ export function createGeminiRunner(options = {}) {
       for (let turnIdx = 0; turnIdx < caseDef.turns.length; turnIdx++) {
         const turnPrompt = caseDef.turns[turnIdx];
         const settingsJson = {
+          ...(geminiAuth === 'api-key'
+            ? {
+                security: {
+                  auth: {
+                    selectedType: 'gemini-api-key',
+                  },
+                },
+              }
+            : {}),
           tools: {
             core: [],
           },
@@ -256,19 +293,28 @@ export function createGeminiRunner(options = {}) {
         }
         cliArgs.push('-p', turnPrompt);
 
-        const env = buildSubscriptionOnlyEnv(process.env, {
+        const env = buildSubscriptionOnlyEnv(envSource, {
           GEMINI_SYSTEM_MD: skillMdPath,
+          ...(apiKey ? { GEMINI_API_KEY: apiKey } : {}),
         });
 
         let rawRes;
         try {
           rawRes = await spawnFn(binary, cliArgs, { cwd: runDir, env, timeoutMs });
         } catch (err) {
-          throw classifySpawnError(err, 'gemini', binary);
+          const classified = classifySpawnError(err, 'gemini', binary);
+          throw new RunnerUnavailableError(
+            classified.reason,
+            redactSecrets(classified.detail, secretsToScrub),
+            classified.runnerName,
+          );
         }
 
+        const safeStdout = redactSecrets(rawRes.stdout, secretsToScrub);
+        const safeStderr = redactSecrets(rawRes.stderr, secretsToScrub);
+
         const { parsedJson, replyText, sessionId: returnedSessionId } = parseStructuredCliStdout(
-          rawRes.stdout,
+          safeStdout,
         );
         if (returnedSessionId) {
           sessionId = returnedSessionId;
@@ -277,17 +323,21 @@ export function createGeminiRunner(options = {}) {
         const failure = inspectCliResult(
           {
             exitCode: rawRes.exitCode,
-            stdout: rawRes.stdout,
-            stderr: rawRes.stderr,
+            stdout: safeStdout,
+            stderr: safeStderr,
             parsedJson,
           },
           'gemini',
         );
         if (failure) {
-          throw failure;
+          throw new RunnerUnavailableError(
+            failure.reason,
+            redactSecrets(failure.detail, secretsToScrub),
+            failure.runnerName,
+          );
         }
 
-        replies.push(replyText);
+        replies.push(redactSecrets(replyText, secretsToScrub));
       }
 
       return {
@@ -500,7 +550,11 @@ export function createClaudeJudge(options = {}) {
 
 export function createDefaultRunners(options = {}) {
   return {
-    gemini: createGeminiRunner(options.gemini),
+    gemini: createGeminiRunner({
+      ...options.gemini,
+      ...(options.geminiAuth ? { geminiAuth: options.geminiAuth } : {}),
+      ...(options.envSource ? { envSource: options.envSource } : {}),
+    }),
     claude: createClaudeRunner(options.claude),
     ...(options.stub ? { stub: options.stub } : {}),
   };

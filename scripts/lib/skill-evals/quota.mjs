@@ -50,6 +50,43 @@ const QUOTA_PATTERNS = [
   /\boverloaded_error\b/i,
 ];
 
+const ERROR_QUOTA_PATTERNS = [
+  ...QUOTA_PATTERNS,
+  /\b429\b/,
+  /\bquota\b/i,
+];
+
+export function redactSecrets(text, secrets = []) {
+  let out = String(text ?? '');
+  for (const rawSecret of secrets) {
+    if (typeof rawSecret !== 'string') continue;
+    const trimmed = rawSecret.trim();
+    for (const candidate of [rawSecret, trimmed, encodeURIComponent(trimmed)]) {
+      if (candidate && candidate.length >= 4 && out.includes(candidate)) {
+        out = out.split(candidate).join('[REDACTED]');
+      }
+    }
+  }
+  return out;
+}
+
+export function deepRedactSecrets(value, secrets = []) {
+  if (typeof value === 'string') {
+    return redactSecrets(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => deepRedactSecrets(item, secrets));
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = deepRedactSecrets(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
+
 function extractMatchingLine(text, regex) {
   for (const line of String(text || '').split(/\r?\n/)) {
     if (regex.test(line)) {
@@ -113,7 +150,8 @@ export function inspectCliResult({ exitCode, stdout = '', stderr = '', parsedJso
 
   const combined = candidateTexts.filter(Boolean).join('\n');
 
-  for (const re of QUOTA_PATTERNS) {
+  const activeQuotaPatterns = exitCode !== 0 || isErrorJson ? ERROR_QUOTA_PATTERNS : QUOTA_PATTERNS;
+  for (const re of activeQuotaPatterns) {
     if (re.test(combined)) {
       const line = extractMatchingLine(combined, re);
       return new RunnerUnavailableError(

@@ -1,5 +1,6 @@
 name: no-asking-between-steps
 description: Verifies the skill continues directly to write_storyboard without asking follow-up questions
+synthetic: true
 skill: ./skill-fixed.md
 runner: gemini
 runs: 3
