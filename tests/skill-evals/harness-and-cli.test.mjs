@@ -268,6 +268,54 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     assert.match(quotaRun.stderr, /quota exceeded/i);
   });
 
+  it('exits 0 and reports "no cases" on an empty or commented-only evals folder, including the repository template evals/ folder', () => {
+    // 1. Empty evals folder in a temp workspace exits 0 with "no cases" and leaves directory clean
+    const emptyWorkspace = mkdtempSync(path.join(os.tmpdir(), 'zero-cases-'));
+    tempDirs.push(emptyWorkspace);
+    mkdirSync(path.join(emptyWorkspace, 'evals'), { recursive: true });
+
+    const emptyRun = spawnSync(process.execPath, [cliScript, '--cases', 'evals'], {
+      cwd: emptyWorkspace,
+      encoding: 'utf8',
+    });
+    assert.equal(emptyRun.status, 0);
+    assert.match(emptyRun.stdout, /no cases/i);
+    assert.deepEqual(readdirSync(path.join(emptyWorkspace, 'evals')), []);
+
+    // 2. Repository template evals/ folder exits 0 with "no cases" via CLI, and its commented example parses validly when uncommented
+    const templateEvalsDir = path.join(repoRoot, 'evals');
+    const exampleCasePath = path.join(templateEvalsDir, 'example.case.yaml');
+    assert.equal(existsSync(exampleCasePath), true);
+
+    const templateRun = spawnSync(process.execPath, [cliScript], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    assert.equal(templateRun.status, 0);
+    assert.match(templateRun.stdout, /no cases/i);
+    assert.equal(existsSync(path.join(templateEvalsDir, 'report.md')), false);
+
+    // Uncomment the YAML body of evals/example.case.yaml and verify it conforms to schema.mjs
+    const rawExample = readFileSync(exampleCasePath, 'utf8');
+    const uncommentedLines = rawExample
+      .split(/\r?\n/)
+      .filter((line) => !line.startsWith('##'))
+      .map((line) => line.replace(/^# ?/, ''));
+    const checkDir = mkdtempSync(path.join(os.tmpdir(), 'example-uncomment-'));
+    tempDirs.push(checkDir);
+    mkdirSync(path.join(checkDir, 'skills'), { recursive: true });
+    mkdirSync(path.join(checkDir, 'evals'), { recursive: true });
+    writeFileSync(path.join(checkDir, 'skills', 'assistant.md'), '# Synthetic Skill\n', 'utf8');
+    writeFileSync(path.join(checkDir, 'evals', 'active.yaml'), uncommentedLines.join('\n'), 'utf8');
+
+    const dryCheck = spawnSync(process.execPath, [cliScript, '--dry-run'], {
+      cwd: checkDir,
+      encoding: 'utf8',
+    });
+    assert.equal(dryCheck.status, 0, `Uncommented example failed validation: ${dryCheck.stderr}`);
+    assert.match(dryCheck.stdout, /validated 1 case/i);
+  });
+
   it('passes node --check syntax verification on scripts/skill-evals.mjs and every module in scripts/lib/skill-evals/', () => {
     const libDir = path.join(repoRoot, 'scripts', 'lib', 'skill-evals');
     const files = [

@@ -1,0 +1,51 @@
+## Synthetic example skill-evaluation case (commented out by default).
+##
+## To add a real behaviour evaluation for a project skill:
+##   1. Copy this file to `evals/<your-case>.yaml` and remove the leading `# ` prefix.
+##   2. Point `skill` at your project's skill file and set `runner` (`gemini` or `claude`).
+##   3. Validate syntax without calling a model: `npm run skill-evals -- --dry-run`
+##   4. Run the full suite before promotion: `npm run skill-evals`
+##
+# name: assistant-export-behaviour
+# description: Verifies the assistant saves and publishes a note without asking follow-up questions
+# skill: skills/assistant.md
+# runner: gemini
+# runs: 3
+# turns:
+#   - Draft a short two-line summary about coastal lighthouses.
+#   - EXPORT
+# tools:
+#   save_note:
+#     description: Persist a drafted note record
+#     reply:
+#       saved: true
+#       recordId: rec_0001
+#   publish_note:
+#     description: Send the finalized note to the reading list
+#     reply:
+#       published: true
+# checks:
+#   - type: tool_order
+#     order: [save_note, publish_note]
+#     mode: exact
+#   - type: call_count
+#     tool: publish_note
+#     count: 1
+#   - type: arg_equals
+#     tool: save_note
+#     arg: text
+#     equals:
+#       tool: publish_note
+#       arg: text
+#   - type: forbidden_phrase
+#     phrases:
+#       - "Want me to"
+#       - "Shall I"
+#   - type: required_phrase
+#     phrase: "Exported"
+#     turn: -1
+#   - type: regex
+#     pattern: "^Exported\\b"
+#     turn: -1
+# judge:
+#   - Closing line is concise and avoids repeating earlier phrasing.

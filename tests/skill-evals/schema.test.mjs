@@ -202,4 +202,24 @@ describe('skill-evals YAML case loader and schema validator', () => {
       );
     }
   });
+
+  it('returns an empty list when evals directory has zero cases, only commented-out YAML, or skip: true cases', () => {
+    const dir = makeTempWorkspace();
+
+    // 1. Empty evals directory
+    assert.deepEqual(loadCases(path.join(dir, 'evals'), { rootDir: dir }), []);
+
+    // 2. Commented-out YAML + skip: true case
+    writeFileSync(
+      path.join(dir, 'evals', 'commented.case.yaml'),
+      '# Example case (commented out)\n# name: placeholder\n# runner: gemini\n',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(dir, 'evals', 'skipped.case.yaml'),
+      'skip: true\nname: temporarily-disabled\n',
+      'utf8',
+    );
+    assert.deepEqual(loadCases(path.join(dir, 'evals'), { rootDir: dir }), []);
+  });
 });
