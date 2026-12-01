@@ -9,6 +9,7 @@ import {
   createClaudeJudge,
   createClaudeRunner,
   createGeminiRunner,
+  isPathInsideDir,
 } from '../../scripts/lib/skill-evals/runners.mjs';
 
 const tempDirs = [];
@@ -457,6 +458,48 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
         text.includes(encodeURIComponent(canaryValue)),
         false,
         `Kept artifact ${file} leaked URL-encoded secret`,
+      );
+    }
+  });
+
+  it('places Gemini run workspace, isolated home, and temp directories outside os.homedir() even when TEMP/TMP point under the user profile', async () => {
+    const homeSubTemp = mkdtempSync(path.join(os.homedir(), '.skill-evals-profile-tmp-'));
+    tempDirs.push(homeSubTemp);
+    assert.equal(isPathInsideDir(homeSubTemp, os.homedir()), true);
+
+    const observedPaths = [];
+    const runner = createGeminiRunner({
+      geminiAuth: 'api-key',
+      envSource: {
+        ...process.env,
+        SKILL_EVALS_GEMINI_API_KEY: ['canary', 'temp', 'isolation'].join('-'),
+        TEMP: homeSubTemp,
+        TMP: homeSubTemp,
+        TMPDIR: homeSubTemp,
+      },
+      spawnFn: async (_cmd, _args, opts) => {
+        observedPaths.push({
+          cwd: opts.cwd,
+          home: opts.env.GEMINI_CLI_HOME,
+          tmp: opts.env.TMP,
+          temp: opts.env.TEMP,
+          tmpdir: opts.env.TMPDIR,
+        });
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ session_id: 's-neutral', response: 'Done.' }),
+          stderr: '',
+        };
+      },
+    });
+
+    await runner({ ...makeDummyCase('gemini'), turns: ['Single turn'] }, { runIndex: 0 });
+    assert.equal(observedPaths.length, 1);
+    for (const [key, dirPath] of Object.entries(observedPaths[0])) {
+      assert.equal(
+        isPathInsideDir(dirPath, os.homedir()),
+        false,
+        `Expected ${key} (${dirPath}) to be outside os.homedir()`,
       );
     }
   });

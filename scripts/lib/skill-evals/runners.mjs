@@ -239,14 +239,75 @@ function readRecordedCalls(logPath) {
     .map((line) => JSON.parse(line));
 }
 
-function makeRunTempDir(prefix) {
-  let baseTmp = os.tmpdir();
+function normalizePathForComparison(targetPath) {
+  let resolved = path.resolve(targetPath);
   try {
-    baseTmp = realpathSync.native(baseTmp);
+    resolved = realpathSync.native(resolved);
   } catch {
-    // Fall back to os.tmpdir()
+    // Keep path.resolve result when target does not exist yet
   }
-  return mkdtempSync(path.join(baseTmp, prefix));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function isPathInsideDir(targetPath, parentDir) {
+  if (!targetPath || !parentDir) return false;
+  const normTarget = normalizePathForComparison(targetPath);
+  const normParent = normalizePathForComparison(parentDir).replace(/[\\/]+$/, '');
+  return normTarget === normParent || normTarget.startsWith(`${normParent}${path.sep}`);
+}
+
+function makeRunTempDir(prefix, envSource = process.env) {
+  const homeDir = os.homedir();
+  const explicitNeutral =
+    typeof envSource?.SKILL_EVALS_TMPDIR === 'string' && envSource.SKILL_EVALS_TMPDIR.trim() !== ''
+      ? envSource.SKILL_EVALS_TMPDIR.trim()
+      : null;
+
+  const envTmp =
+    explicitNeutral ||
+    envSource?.TMPDIR ||
+    envSource?.TEMP ||
+    envSource?.TMP ||
+    os.tmpdir();
+
+  const candidates = [];
+  if (explicitNeutral) {
+    candidates.push(explicitNeutral);
+  } else if (!isPathInsideDir(envTmp, homeDir)) {
+    candidates.push(envTmp);
+  } else {
+    // Default OS temp lies under the user profile directory (common on Windows),
+    // which Gemini CLI surfaces inside <session_context>. Prefer a neutral root
+    // outside os.homedir() so requests never carry the user-profile folder name.
+    if (process.platform === 'win32') {
+      const driveRoot = path.parse(path.resolve(homeDir)).root || 'C:\\';
+      candidates.push(path.join(driveRoot, 'skill-evals-tmp'));
+      if (envSource?.ProgramData) {
+        candidates.push(path.join(envSource.ProgramData, 'skill-evals-tmp'));
+      }
+    } else {
+      candidates.push('/tmp', '/var/tmp');
+    }
+    candidates.push(envTmp);
+  }
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      mkdirSync(candidate, { recursive: true });
+      let realBase = candidate;
+      try {
+        realBase = realpathSync.native(candidate);
+      } catch {
+        // Keep candidate path
+      }
+      return mkdtempSync(path.join(realBase, prefix));
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 function safeRemoveDir(dirPath) {
@@ -423,7 +484,7 @@ export function createGeminiRunner(options = {}) {
     }
 
     const secretsToScrub = apiKey ? [apiKey] : [];
-    const runDir = makeRunTempDir('skill-eval-gemini-');
+    const runDir = makeRunTempDir('skill-eval-gemini-', envSource);
     const skillMdPath = path.join(runDir, 'skill-system.md');
     const specPath = path.join(runDir, 'tools-spec.json');
     const logPath = path.join(runDir, 'calls.jsonl');
@@ -444,6 +505,8 @@ export function createGeminiRunner(options = {}) {
             {
               general: {
                 maxAttempts: 1,
+                enableAutoUpdate: false,
+                enableAutoUpdateNotification: false,
                 plan: { enabled: false },
                 topicUpdateNarration: false,
               },
@@ -482,6 +545,8 @@ export function createGeminiRunner(options = {}) {
         const settingsJson = {
           general: {
             maxAttempts: 1,
+            enableAutoUpdate: false,
+            enableAutoUpdateNotification: false,
             plan: {
               enabled: false,
             },
