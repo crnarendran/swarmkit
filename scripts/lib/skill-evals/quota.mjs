@@ -193,6 +193,20 @@ export function inspectCliResult({ exitCode, stdout = '', stderr = '', parsedJso
   }
 
   if (exitCode !== 0 || isErrorJson) {
+    // Node 24 on Windows occasionally hits a post-exit libuv handle-closing
+    // assertion (`!(handle->flags & UV_HANDLE_CLOSING)`, exit 3221226505) during
+    // process teardown *after* Gemini CLI has already flushed valid JSON output.
+    const hasCompleteNonErrorJson =
+      !isErrorJson &&
+      parsedJson &&
+      (typeof parsedJson.response === 'string' || typeof parsedJson.result === 'string');
+    if (
+      hasCompleteNonErrorJson &&
+      /Assertion failed:\s*!\(handle->flags\s*&\s*UV_HANDLE_CLOSING\)/.test(stderr)
+    ) {
+      return null;
+    }
+
     const detail = (
       (typeof parsedJson?.result === 'string' && parsedJson.result) ||
       stderr.trim() ||
