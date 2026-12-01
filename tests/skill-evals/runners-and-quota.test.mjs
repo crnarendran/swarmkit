@@ -10,6 +10,7 @@ import {
   createClaudeRunner,
   createGeminiRunner,
   isPathInsideDir,
+  makeRunTempDir,
 } from '../../scripts/lib/skill-evals/runners.mjs';
 
 const tempDirs = [];
@@ -502,5 +503,87 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
         `Expected ${key} (${dirPath}) to be outside os.homedir()`,
       );
     }
+  });
+
+  it('fails closed (exit 2) when TEMP is inside os.homedir() and all neutral temp candidates are unwritable, never falling back to a profile path', async () => {
+    const homeSubTemp = mkdtempSync(path.join(os.homedir(), '.skill-evals-profile-fallback-'));
+    tempDirs.push(homeSubTemp);
+
+    const blockerHolder = mkdtempSync(path.join(os.tmpdir(), 'unwritable-blocker-'));
+    tempDirs.push(blockerHolder);
+    const blockerFile = path.join(blockerHolder, 'regular-file-not-dir');
+    writeFileSync(blockerFile, 'blocked', 'utf8');
+
+    const unwritableCandidates = [
+      blockerFile,
+      path.join(blockerFile, 'cannot-mkdir-under-file'),
+      homeSubTemp, // Even if a candidate points inside homedir, it must be rejected
+    ];
+
+    // 1. Direct makeRunTempDir check: throws exit 2 and never returns a path inside os.homedir()
+    assert.throws(
+      () =>
+        makeRunTempDir('skill-eval-gemini-', {
+          envSource: {
+            TEMP: homeSubTemp,
+            TMP: homeSubTemp,
+            TMPDIR: homeSubTemp,
+          },
+          runnerName: 'gemini',
+          neutralTempCandidates: unwritableCandidates,
+        }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.match(err.message, /no temp root outside the user profile; set SKILL_EVALS_TMPDIR/);
+        return true;
+      },
+    );
+
+    // 2. Also fails closed if SKILL_EVALS_TMPDIR itself points inside os.homedir()
+    assert.throws(
+      () =>
+        makeRunTempDir('skill-eval-gemini-', {
+          envSource: {
+            SKILL_EVALS_TMPDIR: homeSubTemp,
+          },
+          runnerName: 'gemini',
+        }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.match(err.message, /no temp root outside the user profile; set SKILL_EVALS_TMPDIR/);
+        return true;
+      },
+    );
+
+    // 3. End-to-end through createGeminiRunner: rejects with exit 2 and never invokes spawnFn
+    let spawnCalled = false;
+    const runner = createGeminiRunner({
+      geminiAuth: 'api-key',
+      neutralTempCandidates: unwritableCandidates,
+      envSource: {
+        ...process.env,
+        SKILL_EVALS_GEMINI_API_KEY: ['canary', 'fail', 'closed'].join('-'),
+        TEMP: homeSubTemp,
+        TMP: homeSubTemp,
+        TMPDIR: homeSubTemp,
+      },
+      spawnFn: async () => {
+        spawnCalled = true;
+        return { exitCode: 0, stdout: '{}', stderr: '' };
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ ...makeDummyCase('gemini'), turns: ['Single turn'] }, { runIndex: 0 }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.match(err.message, /no temp root outside the user profile; set SKILL_EVALS_TMPDIR/);
+        return true;
+      },
+    );
+    assert.equal(spawnCalled, false);
   });
 });

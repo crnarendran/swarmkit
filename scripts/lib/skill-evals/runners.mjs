@@ -256,7 +256,10 @@ export function isPathInsideDir(targetPath, parentDir) {
   return normTarget === normParent || normTarget.startsWith(`${normParent}${path.sep}`);
 }
 
-function makeRunTempDir(prefix, envSource = process.env) {
+export function makeRunTempDir(
+  prefix,
+  { envSource = process.env, runnerName = null, neutralTempCandidates = null } = {},
+) {
   const homeDir = os.homedir();
   const explicitNeutral =
     typeof envSource?.SKILL_EVALS_TMPDIR === 'string' && envSource.SKILL_EVALS_TMPDIR.trim() !== ''
@@ -272,27 +275,28 @@ function makeRunTempDir(prefix, envSource = process.env) {
 
   const candidates = [];
   if (explicitNeutral) {
-    candidates.push(explicitNeutral);
+    if (!isPathInsideDir(explicitNeutral, homeDir)) {
+      candidates.push(explicitNeutral);
+    }
   } else if (!isPathInsideDir(envTmp, homeDir)) {
     candidates.push(envTmp);
-  } else {
+  } else if (Array.isArray(neutralTempCandidates)) {
+    candidates.push(...neutralTempCandidates);
+  } else if (process.platform === 'win32') {
     // Default OS temp lies under the user profile directory (common on Windows),
-    // which Gemini CLI surfaces inside <session_context>. Prefer a neutral root
-    // outside os.homedir() so requests never carry the user-profile folder name.
-    if (process.platform === 'win32') {
-      const driveRoot = path.parse(path.resolve(homeDir)).root || 'C:\\';
-      candidates.push(path.join(driveRoot, 'skill-evals-tmp'));
-      if (envSource?.ProgramData) {
-        candidates.push(path.join(envSource.ProgramData, 'skill-evals-tmp'));
-      }
-    } else {
-      candidates.push('/tmp', '/var/tmp');
+    // which Gemini CLI surfaces inside <session_context>. Fail closed if no
+    // neutral root outside os.homedir() can be created.
+    const driveRoot = path.parse(path.resolve(homeDir)).root || 'C:\\';
+    candidates.push(path.join(driveRoot, 'skill-evals-tmp'));
+    if (envSource?.ProgramData) {
+      candidates.push(path.join(envSource.ProgramData, 'skill-evals-tmp'));
     }
-    candidates.push(envTmp);
+  } else {
+    candidates.push('/tmp', '/var/tmp');
   }
 
   for (const candidate of candidates) {
-    if (!candidate) continue;
+    if (!candidate || isPathInsideDir(candidate, homeDir)) continue;
     try {
       mkdirSync(candidate, { recursive: true });
       let realBase = candidate;
@@ -301,13 +305,23 @@ function makeRunTempDir(prefix, envSource = process.env) {
       } catch {
         // Keep candidate path
       }
-      return mkdtempSync(path.join(realBase, prefix));
+      if (isPathInsideDir(realBase, homeDir)) continue;
+      const created = mkdtempSync(path.join(realBase, prefix));
+      if (isPathInsideDir(created, homeDir)) {
+        safeRemoveDir(created);
+        continue;
+      }
+      return created;
     } catch {
       // Try next candidate
     }
   }
 
-  return mkdtempSync(path.join(os.tmpdir(), prefix));
+  throw new RunnerUnavailableError(
+    'runner_error',
+    'no temp root outside the user profile; set SKILL_EVALS_TMPDIR',
+    runnerName,
+  );
 }
 
 function safeRemoveDir(dirPath) {
@@ -462,6 +476,7 @@ export function createGeminiRunner(options = {}) {
   const geminiAuth = options.geminiAuth ?? 'oauth';
   const keepCliArtifactsDir = options.keepCliArtifactsDir ?? null;
   const envSource = options.envSource ?? process.env;
+  const neutralTempCandidates = options.neutralTempCandidates ?? null;
 
   return async function runGeminiCase(caseDef, runMeta = {}) {
     let apiKey = null;
@@ -484,7 +499,11 @@ export function createGeminiRunner(options = {}) {
     }
 
     const secretsToScrub = apiKey ? [apiKey] : [];
-    const runDir = makeRunTempDir('skill-eval-gemini-', envSource);
+    const runDir = makeRunTempDir('skill-eval-gemini-', {
+      envSource,
+      runnerName: 'gemini',
+      neutralTempCandidates,
+    });
     const skillMdPath = path.join(runDir, 'skill-system.md');
     const specPath = path.join(runDir, 'tools-spec.json');
     const logPath = path.join(runDir, 'calls.jsonl');
@@ -721,7 +740,7 @@ export function createClaudeRunner(options = {}) {
   const timeoutMs = options.timeoutMs ?? 180_000;
 
   return async function runClaudeCase(caseDef) {
-    const runDir = makeRunTempDir('skill-eval-claude-');
+    const runDir = makeRunTempDir('skill-eval-claude-', { runnerName: 'claude' });
     try {
       const specPath = path.join(runDir, 'tools-spec.json');
       const logPath = path.join(runDir, 'calls.jsonl');
@@ -826,7 +845,7 @@ export function createClaudeJudge(options = {}) {
   const model = options.model ?? null;
 
   return async function runJudge({ name = null, rubric, turns = [], replies = [], calls = [] }) {
-    const runDir = makeRunTempDir('skill-eval-judge-');
+    const runDir = makeRunTempDir('skill-eval-judge-', { runnerName: 'judge (claude)' });
     try {
       const emptyMcpPath = path.join(runDir, 'empty-mcp.json');
       writeFileSync(emptyMcpPath, JSON.stringify({ mcpServers: {} }), 'utf8');

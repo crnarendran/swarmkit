@@ -146,11 +146,14 @@ function startLocalFakeGeminiServer() {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
+          Connection: 'close',
         });
         res.end(`data: ${JSON.stringify(responsePayload)}\r\n\r\n`);
       } else {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          Connection: 'close',
+        });
         res.end(JSON.stringify(responsePayload));
       }
     });
