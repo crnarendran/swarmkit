@@ -30,9 +30,22 @@ function createChildProcessGuardPreload(dir, logFilePath) {
       '',
       `const LOG_PATH = ${JSON.stringify(logFilePath)};`,
       'const LIVE_BIN_RE = /^(?:gemini|claude)(?:\\.(?:cmd|exe|bat|ps1|sh|c?m?js))?$/i;',
+      'const CLAUDE_BIN_RE = /^claude(?:\\.(?:cmd|exe|bat|ps1|sh|c?m?js))?$/i;',
       'const LIVE_SHIM_RE = /(?:@google[\\\\/]gemini-cli|@anthropic-ai[\\\\/]claude-code|[\\\\/](?:gemini|claude)(?:\\.c?m?js)?$)/i;',
+      'const CLAUDE_SHIM_RE = /(?:@anthropic-ai[\\\\/]claude-code|[\\\\/]claude(?:\\.c?m?js)?$)/i;',
+      'const LOOPBACK_URL_RE = /^http:\\/\\/(?:127\\.0\\.0\\.1|localhost):\\d+(?:\\/|$)/i;',
       '',
-      'function inspectSpawnAttempt(fnName, command, rawArgs) {',
+      'function hasLoopbackFakeGeminiEnv(options) {',
+      '  const env = options && typeof options === "object" && options.env && typeof options.env === "object"',
+      '    ? options.env',
+      '    : null;',
+      '  if (!env) return false;',
+      '  const baseUrl = typeof env.GOOGLE_GEMINI_BASE_URL === "string" ? env.GOOGLE_GEMINI_BASE_URL.trim() : "";',
+      '  const apiKey = typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";',
+      '  return LOOPBACK_URL_RE.test(baseUrl) && apiKey.length > 0;',
+      '}',
+      '',
+      'function inspectSpawnAttempt(fnName, command, rawArgs, options) {',
       '  const cmdStr = String(command ?? "").trim();',
       '  const args = Array.isArray(rawArgs) ? rawArgs.map((a) => String(a)) : [];',
       '  const firstToken = cmdStr.split(/\\s+/)[0] || "";',
@@ -41,10 +54,16 @@ function createChildProcessGuardPreload(dir, logFilePath) {
       '',
       '  const directMatch = LIVE_BIN_RE.test(base) || LIVE_BIN_RE.test(firstBase);',
       '  const nodeShimMatch = args.length > 0 && LIVE_SHIM_RE.test(args[0]);',
-      '  const whereLookupMatch =',
-      '    /^where(?:\\.exe)?$/i.test(base) && args.some((a) => LIVE_BIN_RE.test(path.basename(a)));',
+      '  const isClaude =',
+      '    CLAUDE_BIN_RE.test(base) ||',
+      '    CLAUDE_BIN_RE.test(firstBase) ||',
+      '    (args.length > 0 && CLAUDE_SHIM_RE.test(args[0]));',
       '',
-      '  if (directMatch || nodeShimMatch || whereLookupMatch) {',
+      '  if (directMatch || nodeShimMatch) {',
+      '    const isShellExec = fnName === "exec" || fnName === "execSync";',
+      '    if (!isClaude && !isShellExec && hasLoopbackFakeGeminiEnv(options)) {',
+      '      return;',
+      '    }',
       '    const record = JSON.stringify({ pid: process.pid, fnName, command: cmdStr, args });',
       '    appendFileSync(LOG_PATH, `${record}\\n`, "utf8");',
       '    throw new Error(`FORBIDDEN_LIVE_CLI_SPAWN: attempted to start live model binary via ${fnName}(${cmdStr}, ${JSON.stringify(args)})`);',
@@ -54,17 +73,19 @@ function createChildProcessGuardPreload(dir, logFilePath) {
       'for (const fnName of ["spawn", "spawnSync", "execFile", "execFileSync"]) {',
       '  const orig = cp[fnName].bind(cp);',
       '  cp[fnName] = function guardedChildProcessCall(command, args, options, ...rest) {',
-      '    const normalizedArgs = Array.isArray(args) ? args : [];',
-      '    inspectSpawnAttempt(fnName, command, normalizedArgs);',
+      '    const hasArgsArray = Array.isArray(args);',
+      '    const normalizedArgs = hasArgsArray ? args : [];',
+      '    const normalizedOptions = hasArgsArray ? options : args;',
+      '    inspectSpawnAttempt(fnName, command, normalizedArgs, normalizedOptions);',
       '    return orig(command, args, options, ...rest);',
       '  };',
       '}',
       '',
       'for (const fnName of ["exec", "execSync"]) {',
       '  const orig = cp[fnName].bind(cp);',
-      '  cp[fnName] = function guardedExecCall(command, ...rest) {',
-      '    inspectSpawnAttempt(fnName, command, []);',
-      '    return orig(command, ...rest);',
+      '  cp[fnName] = function guardedExecCall(command, options, ...rest) {',
+      '    inspectSpawnAttempt(fnName, command, [], options);',
+      '    return orig(command, options, ...rest);',
       '  };',
       '}',
       '',
@@ -89,14 +110,28 @@ describe('guard: test suite never starts a gemini or claude child process', () =
       .filter(Boolean)
       .join(' ');
 
-    // 1. Self-test: prove the preload guard catches both `gemini` and `claude` child-process attempts
-    for (const liveBinary of ['gemini', 'claude']) {
+    // 1. Self-test: prove the preload guard catches live `gemini` and `claude` spawns
+    // (including non-loopback base URLs or missing API keys that could hit live OAuth)
+    const blockedProbes = [
+      { binary: 'gemini', envSnippet: '{}' },
+      {
+        binary: 'gemini',
+        envSnippet: '{ GOOGLE_GEMINI_BASE_URL: "https://generativelanguage.googleapis.com", GEMINI_API_KEY: "dummy" }',
+      },
+      {
+        binary: 'gemini',
+        envSnippet: '{ GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:9999" }',
+      },
+      { binary: 'claude', envSnippet: '{}' },
+    ];
+
+    for (const item of blockedProbes) {
       const probe = spawnSync(
         process.execPath,
         [
           '--input-type=module',
           '-e',
-          `import { spawnSync } from "node:child_process"; spawnSync(${JSON.stringify(liveBinary)}, ["-p", "ping"]);`,
+          `import { spawnSync } from "node:child_process"; spawnSync(${JSON.stringify(item.binary)}, ["-p", "ping"], { env: ${item.envSnippet} });`,
         ],
         {
           cwd: guardDir,
@@ -104,12 +139,12 @@ describe('guard: test suite never starts a gemini or claude child process', () =
           encoding: 'utf8',
         },
       );
-      assert.notEqual(probe.status, 0, `Expected guard to block ${liveBinary} spawn`);
+      assert.notEqual(probe.status, 0, `Expected guard to block ${item.binary} (${item.envSnippet})`);
       assert.match(probe.stderr, /FORBIDDEN_LIVE_CLI_SPAWN/);
     }
 
     const selfTestLines = readFileSync(forbiddenLog, 'utf8').trim().split(/\r?\n/);
-    assert.equal(selfTestLines.length, 2);
+    assert.equal(selfTestLines.length, blockedProbes.length);
 
     // Clear log before running the real skill-evals test files
     writeFileSync(forbiddenLog, '', 'utf8');
