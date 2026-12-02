@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { runSkillEvals } from '../../scripts/lib/skill-evals/harness.mjs';
 import { RunnerUnavailableError } from '../../scripts/lib/skill-evals/quota.mjs';
 import { loadCaseFile, loadCases } from '../../scripts/lib/skill-evals/schema.mjs';
-import { runCli } from '../../scripts/skill-evals.mjs';
+import { parseCliArgs, runCli } from '../../scripts/skill-evals.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
@@ -221,6 +221,7 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
     assert.equal(helpRun.status, 0);
     assert.match(helpRun.stdout, /Usage:/);
     assert.match(helpRun.stdout, /--keep-cli-artifacts/);
+    assert.match(helpRun.stdout, /--case-timeout-ms/);
     assert.deepEqual(readdirSync(emptyDir), []);
 
     const stubDir = mkdtempSync(path.join(os.tmpdir(), 'cli-missing-'));
@@ -603,6 +604,83 @@ describe('skill-evals harness orchestration, N-run semantics, reports, and CLI e
       },
     );
     assert.equal(dryApiKeyOnSynthetic.status, 0, dryApiKeyOnSynthetic.stderr);
+  });
+
+  it('supports --case-timeout-ms CLI flag, rejects invalid values with exit 2, and aborts timed-out runs with exit 2 and zero retries', async () => {
+    assert.equal(parseCliArgs([]).caseTimeoutMs, null);
+    assert.equal(parseCliArgs(['--case-timeout-ms', '300000']).caseTimeoutMs, 300_000);
+    assert.equal(parseCliArgs(['--case-timeout-ms=240000']).caseTimeoutMs, 240_000);
+
+    for (const badVal of ['0', '-50', 'abc', '150.5', '100ms']) {
+      let errOut = '';
+      const code = await runCli(['--case-timeout-ms', badVal], {
+        stderr: {
+          write: (chunk) => {
+            errOut += chunk;
+          },
+        },
+      });
+      assert.equal(code, 2, `Expected exit 2 for --case-timeout-ms ${badVal}`);
+      assert.match(errOut, /--case-timeout-ms must be a positive integer/);
+    }
+
+    // Real subprocess timeout via inert sleeper script (not gemini/claude): kills process and stops at run 1 with exit 2
+    const dir = setupEvalFixture(
+      [
+        'name: timeout-probe',
+        'synthetic: true',
+        'skill: skills/storyteller.md',
+        'runner: gemini',
+        'runs: 3',
+        'turns:',
+        '  - Slow turn',
+        'checks:',
+        '  - type: required_phrase',
+        '    phrase: ok',
+      ].join('\n'),
+    );
+    const sleeperCmd = path.join(dir, 'sleeper.mjs');
+    writeFileSync(sleeperCmd, 'setTimeout(() => {}, 10000);\n', 'utf8');
+
+    const { createDefaultRunners, defaultSpawnProcess } = await import('../../scripts/lib/skill-evals/runners.mjs');
+    let spawnCount = 0;
+    const customDefaultRunners = createDefaultRunners({
+      caseTimeoutMs: 120,
+      gemini: {
+        binary: process.execPath,
+        spawnFn: async (bin, _args, opts) => {
+          spawnCount += 1;
+          return defaultSpawnProcess(bin, [sleeperCmd], opts);
+        },
+      },
+    });
+
+    let errText = '';
+    const exitCode = await runCli(
+      [
+        '--cases',
+        path.join(dir, 'evals'),
+        '--case-timeout-ms',
+        '120',
+        '--report',
+        path.join(dir, 'out.md'),
+        '--json',
+        path.join(dir, 'out.json'),
+      ],
+      {
+        cwd: dir,
+        runners: customDefaultRunners,
+        stderr: {
+          write: (chunk) => {
+            errText += chunk;
+          },
+        },
+      },
+    );
+
+    assert.equal(exitCode, 2);
+    assert.equal(spawnCount, 1, 'Expected zero retries after per-case timeout');
+    assert.match(errText, /timed out after 120ms/);
   });
 
   it('passes node --check syntax verification on scripts/skill-evals.mjs and every module in scripts/lib/skill-evals/', () => {

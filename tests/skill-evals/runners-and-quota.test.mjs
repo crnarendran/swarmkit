@@ -8,7 +8,9 @@ import { RunnerUnavailableError } from '../../scripts/lib/skill-evals/quota.mjs'
 import {
   createClaudeJudge,
   createClaudeRunner,
+  createDefaultRunners,
   createGeminiRunner,
+  DEFAULT_CASE_TIMEOUT_MS,
   isPathInsideDir,
   makeRunTempDir,
 } from '../../scripts/lib/skill-evals/runners.mjs';
@@ -585,5 +587,80 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       },
     );
     assert.equal(spawnCalled, false);
+  });
+
+  it('keeps default timeout at 180000ms per turn on multi-turn cases and applies shared per-case deadline only when caseTimeoutMs is given', async () => {
+    assert.equal(DEFAULT_CASE_TIMEOUT_MS, 180_000);
+
+    // 1. Default (no caseTimeoutMs): a 2-turn case gets a full 180000ms on BOTH Turn 1 and Turn 2
+    const seenDefaultGeminiTimeouts = [];
+    const seenDefaultClaudeTimeouts = [];
+    const defaultRunners = createDefaultRunners({
+      gemini: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenDefaultGeminiTimeouts.push(opts.timeoutMs);
+          await new Promise((r) => setTimeout(r, 25));
+          return { exitCode: 0, stdout: JSON.stringify({ session_id: 's1', response: 'ok' }), stderr: '' };
+        },
+      },
+      claude: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenDefaultClaudeTimeouts.push(opts.timeoutMs);
+          await new Promise((r) => setTimeout(r, 25));
+          return { exitCode: 0, stdout: JSON.stringify({ type: 'result', is_error: false, result: 'ok' }), stderr: '' };
+        },
+      },
+    });
+
+    await defaultRunners.gemini({ ...makeDummyCase('gemini'), turns: ['Turn 1', 'Turn 2'] }, { runIndex: 0 });
+    await defaultRunners.claude({ ...makeDummyCase('claude'), turns: ['Turn 1', 'Turn 2'] }, { runIndex: 0 });
+    assert.deepEqual(seenDefaultGeminiTimeouts, [180_000, 180_000]);
+    assert.deepEqual(seenDefaultClaudeTimeouts, [180_000, 180_000]);
+
+    // 2. Explicit caseTimeoutMs: applies a shared per-case deadline across turns
+    const seenCustomGeminiTimeouts = [];
+    const seenCustomClaudeTimeouts = [];
+    const customRunners = createDefaultRunners({
+      caseTimeoutMs: 300_000,
+      gemini: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenCustomGeminiTimeouts.push(opts.timeoutMs);
+          await new Promise((r) => setTimeout(r, 25));
+          return { exitCode: 0, stdout: JSON.stringify({ session_id: 's2', response: 'ok' }), stderr: '' };
+        },
+      },
+      claude: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenCustomClaudeTimeouts.push(opts.timeoutMs);
+          await new Promise((r) => setTimeout(r, 25));
+          return { exitCode: 0, stdout: JSON.stringify({ type: 'result', is_error: false, result: 'ok' }), stderr: '' };
+        },
+      },
+    });
+
+    await customRunners.gemini({ ...makeDummyCase('gemini'), turns: ['Turn 1', 'Turn 2'] }, { runIndex: 0 });
+    await customRunners.claude({ ...makeDummyCase('claude'), turns: ['Turn 1', 'Turn 2'] }, { runIndex: 0 });
+    assert.equal(seenCustomGeminiTimeouts[0], 300_000);
+    assert.ok(seenCustomGeminiTimeouts[1] < 300_000 && seenCustomGeminiTimeouts[1] > 290_000);
+    assert.equal(seenCustomClaudeTimeouts[0], 300_000);
+    assert.ok(seenCustomClaudeTimeouts[1] < 300_000 && seenCustomClaudeTimeouts[1] > 290_000);
+
+    // 3. Multi-turn shared case budget exhaustion: if Turn 1 consumes past caseTimeoutMs, Turn 2 fails closed with exit 2
+    const slowRunner = createGeminiRunner({
+      caseTimeoutMs: 40,
+      spawnFn: async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: 's3', response: 'turn1' }), stderr: '' };
+      },
+    });
+    await assert.rejects(
+      () => slowRunner({ ...makeDummyCase('gemini'), turns: ['Turn 1', 'Turn 2'] }, { runIndex: 0 }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.match(err.message, /timed out after 40ms/);
+        return true;
+      },
+    );
   });
 });
