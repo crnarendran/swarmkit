@@ -27,7 +27,7 @@ Options:
   --cases <path>               Directory or YAML file of eval cases (default: evals)
   --skill <path>               Override the skill file path for loaded case(s)
   --runs <N>                   Override run count per case (default: per-case runs or 3)
-  --case-timeout-ms <ms>       Per-case-run timeout in milliseconds (default: 180000)
+  --case-timeout-ms <ms>       Shared per-case-run timeout in ms (default: 180000ms per turn)
   --gemini-auth <oauth|api-key> Gemini auth mode (default: oauth; api-key reads SKILL_EVALS_GEMINI_API_KEY and requires synthetic: true)
   --keep-cli-artifacts <dir>   Save redacted CLI error dumps and local telemetry logs per run into <dir> (default: off)
   --report <path>              Markdown report output path (default: evals/report.md)

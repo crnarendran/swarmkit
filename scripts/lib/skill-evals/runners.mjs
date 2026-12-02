@@ -474,7 +474,11 @@ function persistRedactedGeminiArtifacts({
 export function createGeminiRunner(options = {}) {
   const spawnFn = options.spawnFn ?? defaultSpawnProcess;
   const binary = options.binary ?? 'gemini';
-  const timeoutMs = options.caseTimeoutMs ?? options.timeoutMs ?? DEFAULT_CASE_TIMEOUT_MS;
+  const perTurnTimeoutMs = options.timeoutMs ?? DEFAULT_CASE_TIMEOUT_MS;
+  const explicitCaseTimeoutMs =
+    options.caseTimeoutMs !== undefined && options.caseTimeoutMs !== null
+      ? options.caseTimeoutMs
+      : null;
   const geminiAuth = options.geminiAuth ?? 'oauth';
   const keepCliArtifactsDir = options.keepCliArtifactsDir ?? null;
   const envSource = options.envSource ?? process.env;
@@ -557,14 +561,23 @@ export function createGeminiRunner(options = {}) {
       const modelConfigs = buildGeminiModelConfigs(caseDef.model);
       const replies = [];
       let sessionId = null;
-      const caseDeadline = Date.now() + timeoutMs;
+      const caseDeadline =
+        explicitCaseTimeoutMs !== null ? Date.now() + explicitCaseTimeoutMs : null;
 
       for (let turnIdx = 0; turnIdx < caseDef.turns.length; turnIdx++) {
-        const turnTimeoutMs = turnIdx === 0 ? timeoutMs : caseDeadline - Date.now();
+        const turnTimeoutMs =
+          caseDeadline === null
+            ? perTurnTimeoutMs
+            : turnIdx === 0
+              ? explicitCaseTimeoutMs
+              : caseDeadline - Date.now();
         if (turnTimeoutMs <= 0) {
           throw new RunnerUnavailableError(
             'runner_error',
-            redactSecrets(`CLI "${binary}" timed out after ${timeoutMs}ms`, secretsToScrub),
+            redactSecrets(
+              `CLI "${binary}" timed out after ${explicitCaseTimeoutMs}ms`,
+              secretsToScrub,
+            ),
             'gemini',
           );
         }
@@ -748,7 +761,11 @@ export function createGeminiRunner(options = {}) {
 export function createClaudeRunner(options = {}) {
   const spawnFn = options.spawnFn ?? defaultSpawnProcess;
   const binary = options.binary ?? 'claude';
-  const timeoutMs = options.caseTimeoutMs ?? options.timeoutMs ?? DEFAULT_CASE_TIMEOUT_MS;
+  const perTurnTimeoutMs = options.timeoutMs ?? DEFAULT_CASE_TIMEOUT_MS;
+  const explicitCaseTimeoutMs =
+    options.caseTimeoutMs !== undefined && options.caseTimeoutMs !== null
+      ? options.caseTimeoutMs
+      : null;
 
   return async function runClaudeCase(caseDef) {
     const runDir = makeRunTempDir('skill-eval-claude-', { runnerName: 'claude' });
@@ -763,13 +780,19 @@ export function createClaudeRunner(options = {}) {
       const isMultiTurn = caseDef.turns.length > 1;
       const allowedTools = (caseDef.tools ?? []).map((t) => `mcp__eval_tools__${t.name}`);
       const replies = [];
-      const caseDeadline = Date.now() + timeoutMs;
+      const caseDeadline =
+        explicitCaseTimeoutMs !== null ? Date.now() + explicitCaseTimeoutMs : null;
 
       for (let turnIdx = 0; turnIdx < caseDef.turns.length; turnIdx++) {
-        const turnTimeoutMs = turnIdx === 0 ? timeoutMs : caseDeadline - Date.now();
+        const turnTimeoutMs =
+          caseDeadline === null
+            ? perTurnTimeoutMs
+            : turnIdx === 0
+              ? explicitCaseTimeoutMs
+              : caseDeadline - Date.now();
         if (turnTimeoutMs <= 0) {
           throw classifySpawnError(
-            new Error(`CLI "${binary}" timed out after ${timeoutMs}ms`),
+            new Error(`CLI "${binary}" timed out after ${explicitCaseTimeoutMs}ms`),
             'claude',
             binary,
           );
