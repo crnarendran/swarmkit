@@ -8,7 +8,9 @@ import { RunnerUnavailableError } from '../../scripts/lib/skill-evals/quota.mjs'
 import {
   createClaudeJudge,
   createClaudeRunner,
+  createDefaultRunners,
   createGeminiRunner,
+  DEFAULT_CASE_TIMEOUT_MS,
   isPathInsideDir,
   makeRunTempDir,
 } from '../../scripts/lib/skill-evals/runners.mjs';
@@ -585,5 +587,68 @@ describe('gemini, claude, and judge runner adapters & exit-2 error classificatio
       },
     );
     assert.equal(spawnCalled, false);
+  });
+
+  it('keeps default per-case timeout at 180000ms and honors configurable caseTimeoutMs across turns', async () => {
+    assert.equal(DEFAULT_CASE_TIMEOUT_MS, 180_000);
+
+    const seenDefaultTimeouts = [];
+    const defaultRunners = createDefaultRunners({
+      gemini: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenDefaultTimeouts.push(opts.timeoutMs);
+          return { exitCode: 0, stdout: JSON.stringify({ session_id: 's1', response: 'ok' }), stderr: '' };
+        },
+      },
+      claude: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenDefaultTimeouts.push(opts.timeoutMs);
+          return { exitCode: 0, stdout: JSON.stringify({ type: 'result', is_error: false, result: 'ok' }), stderr: '' };
+        },
+      },
+    });
+
+    await defaultRunners.gemini({ ...makeDummyCase('gemini'), turns: ['One turn'] }, { runIndex: 0 });
+    await defaultRunners.claude({ ...makeDummyCase('claude'), turns: ['One turn'] }, { runIndex: 0 });
+    assert.deepEqual(seenDefaultTimeouts, [180_000, 180_000]);
+
+    const seenCustomTimeouts = [];
+    const customRunners = createDefaultRunners({
+      caseTimeoutMs: 300_000,
+      gemini: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenCustomTimeouts.push(opts.timeoutMs);
+          return { exitCode: 0, stdout: JSON.stringify({ session_id: 's2', response: 'ok' }), stderr: '' };
+        },
+      },
+      claude: {
+        spawnFn: async (_cmd, _args, opts) => {
+          seenCustomTimeouts.push(opts.timeoutMs);
+          return { exitCode: 0, stdout: JSON.stringify({ type: 'result', is_error: false, result: 'ok' }), stderr: '' };
+        },
+      },
+    });
+
+    await customRunners.gemini({ ...makeDummyCase('gemini'), turns: ['One turn'] }, { runIndex: 0 });
+    await customRunners.claude({ ...makeDummyCase('claude'), turns: ['One turn'] }, { runIndex: 0 });
+    assert.deepEqual(seenCustomTimeouts, [300_000, 300_000]);
+
+    // Multi-turn case budget: if Turn 1 consumes past caseTimeoutMs, Turn 2 fails closed with exit 2
+    const slowRunner = createGeminiRunner({
+      caseTimeoutMs: 40,
+      spawnFn: async () => {
+        await new Promise((r) => setTimeout(r, 60));
+        return { exitCode: 0, stdout: JSON.stringify({ session_id: 's3', response: 'turn1' }), stderr: '' };
+      },
+    });
+    await assert.rejects(
+      () => slowRunner({ ...makeDummyCase('gemini'), turns: ['Turn 1', 'Turn 2'] }, { runIndex: 0 }),
+      (err) => {
+        assert.ok(err instanceof RunnerUnavailableError);
+        assert.equal(err.exitCode, 2);
+        assert.match(err.message, /timed out after 40ms/);
+        return true;
+      },
+    );
   });
 });

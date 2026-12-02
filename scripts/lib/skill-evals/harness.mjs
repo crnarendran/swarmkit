@@ -38,6 +38,7 @@ export async function runSkillEvals({
   casesPath = 'evals',
   rootDir = process.cwd(),
   runs: explicitRuns = null,
+  caseTimeoutMs = null,
   skillOverride = null,
   geminiAuth = 'oauth',
   keepCliArtifactsDir = null,
@@ -48,6 +49,32 @@ export async function runSkillEvals({
   const generatedAt = new Date().toISOString();
   const secretsToScrub = [env?.SKILL_EVALS_GEMINI_API_KEY].filter(Boolean);
   const finish = (payload) => deepRedactSecrets({ auth: geminiAuth, ...payload }, secretsToScrub);
+
+  if (
+    caseTimeoutMs !== null &&
+    caseTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(caseTimeoutMs) || caseTimeoutMs < 1)
+  ) {
+    return finish({
+      status: 'error',
+      exitCode: 2,
+      generatedAt,
+      error: {
+        reason: 'validation_error',
+        message: `Invalid --case-timeout-ms "${caseTimeoutMs}" (expected a positive integer)`,
+      },
+      summary: {
+        totalCases: 0,
+        passedCases: 0,
+        failedCases: 0,
+        totalRuns: 0,
+        passedRuns: 0,
+        failedRuns: 0,
+        reviewCount: 0,
+      },
+      cases: [],
+    });
+  }
 
   if (geminiAuth !== 'oauth' && geminiAuth !== 'api-key') {
     return finish({
@@ -76,6 +103,7 @@ export async function runSkillEvals({
     createDefaultRunners({
       geminiAuth,
       keepCliArtifactsDir,
+      ...(caseTimeoutMs !== null && caseTimeoutMs !== undefined ? { caseTimeoutMs } : {}),
       envSource: env,
     });
   const judgeRunner = customJudge ?? createClaudeJudge();

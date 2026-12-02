@@ -27,6 +27,7 @@ Options:
   --cases <path>               Directory or YAML file of eval cases (default: evals)
   --skill <path>               Override the skill file path for loaded case(s)
   --runs <N>                   Override run count per case (default: per-case runs or 3)
+  --case-timeout-ms <ms>       Per-case-run timeout in milliseconds (default: 180000)
   --gemini-auth <oauth|api-key> Gemini auth mode (default: oauth; api-key reads SKILL_EVALS_GEMINI_API_KEY and requires synthetic: true)
   --keep-cli-artifacts <dir>   Save redacted CLI error dumps and local telemetry logs per run into <dir> (default: off)
   --report <path>              Markdown report output path (default: evals/report.md)
@@ -42,6 +43,7 @@ export function parseCliArgs(argv) {
     casesPath: 'evals',
     skillOverride: null,
     runs: null,
+    caseTimeoutMs: null,
     geminiAuth: 'oauth',
     keepCliArtifactsDir: null,
     reportMdPath: null,
@@ -76,6 +78,26 @@ export function parseCliArgs(argv) {
         throw new Error(`--runs must be a positive integer (received "${raw}")`);
       }
       opts.runs = parsed;
+    } else if (arg === '--case-timeout-ms' && argv[i + 1] !== undefined) {
+      const raw = String(argv[++i]);
+      if (!/^\d+$/.test(raw.trim())) {
+        throw new Error(`--case-timeout-ms must be a positive integer (received "${raw}")`);
+      }
+      const parsed = Number.parseInt(raw.trim(), 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new Error(`--case-timeout-ms must be a positive integer (received "${raw}")`);
+      }
+      opts.caseTimeoutMs = parsed;
+    } else if (arg.startsWith('--case-timeout-ms=')) {
+      const raw = arg.slice('--case-timeout-ms='.length);
+      if (!/^\d+$/.test(raw.trim())) {
+        throw new Error(`--case-timeout-ms must be a positive integer (received "${raw}")`);
+      }
+      const parsed = Number.parseInt(raw.trim(), 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new Error(`--case-timeout-ms must be a positive integer (received "${raw}")`);
+      }
+      opts.caseTimeoutMs = parsed;
     } else if (arg === '--gemini-auth' && argv[i + 1]) {
       const val = argv[++i];
       if (val !== 'oauth' && val !== 'api-key') {
@@ -179,6 +201,7 @@ export async function runCli(argv, deps = {}) {
     casesPath: opts.casesPath,
     rootDir: cwd,
     runs: opts.runs,
+    caseTimeoutMs: opts.caseTimeoutMs,
     skillOverride: opts.skillOverride,
     geminiAuth: opts.geminiAuth,
     keepCliArtifactsDir: opts.keepCliArtifactsDir
